@@ -125,6 +125,16 @@ class SongPotHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             return
 
+        # Quiet stub for Vercel Web Analytics when running locally
+        if path == "/_vercel/insights/script.js":
+            body = b"// Vercel Web Analytics runs automatically when deployed on Vercel.\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path == "/api/info":
             lan_ip = get_lan_ip()
             self.send_json(200, {
