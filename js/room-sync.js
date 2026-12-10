@@ -207,9 +207,14 @@ export class KahootRoomHost {
       return;
     }
 
-    if (msg.type === "vote" && msg.voterId && msg.guessedPlayerId) {
+    if (msg.type === "vote" && msg.voterId) {
       entry.playerId = msg.voterId;
-      this.onPlayerVote?.(msg.voterId, msg.guessedPlayerId);
+      this.onPlayerVote?.(msg.voterId, {
+        guessedPlayerId: msg.guessedPlayerId || "",
+        yearGuess: msg.yearGuess ?? null,
+        timelineSlot: msg.timelineSlot ?? null,
+        doubleDown: Boolean(msg.doubleDown),
+      });
       this.broadcastState();
       return;
     }
@@ -480,20 +485,30 @@ export class KahootRoomPlayer {
     throw new Error("Disconnected from host. Tap Reconnect.");
   }
 
-  async submitVote(guessedPlayerId) {
+  async submitVote(payload) {
+    const data =
+      typeof payload === "string"
+        ? { guessedPlayerId: payload }
+        : {
+            guessedPlayerId: payload?.guessedPlayerId || "",
+            yearGuess: payload?.yearGuess ?? null,
+            timelineSlot: payload?.timelineSlot ?? null,
+            doubleDown: Boolean(payload?.doubleDown),
+          };
+
     if (this.transport === "peerjs" && this.conn?.open) {
-      this.conn.send({ type: "vote", voterId: this.playerId, guessedPlayerId });
+      this.conn.send({ type: "vote", voterId: this.playerId, ...data });
       return;
     }
     if (this.transport === "local") {
       const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/vote`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ voterId: this.playerId, guessedPlayerId }),
+        body: JSON.stringify({ voterId: this.playerId, ...data }),
       });
       if (resp.ok) {
-        const data = await resp.json();
-        if (data.room) this.onStateUpdate?.(data.room);
+        const resJson = await resp.json();
+        if (resJson.room) this.onStateUpdate?.(resJson.room);
       }
       return;
     }

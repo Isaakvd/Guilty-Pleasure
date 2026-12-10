@@ -107,3 +107,21 @@ export function playRevealChord() {
     osc.stop(t + 0.38);
   });
 }
+
+export function playTimerEnd() {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  [330, 261.63].forEach((freq, idx) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sawtooth";
+    const t = now + idx * 0.14;
+    osc.frequency.setValueAtTime(freq, t);
+    gain.gain.setValueAtTime(0.05, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.2);
+  });
+}

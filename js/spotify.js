@@ -382,6 +382,13 @@ export async function getSpotifyProfile() {
   return spotifyFetch("/me");
 }
 
+function parseReleaseYear(raw) {
+  const m = String(raw || "").match(/(\d{4})/);
+  if (!m) return null;
+  const yr = Number(m[1]);
+  return yr >= 1900 && yr <= 2035 ? yr : null;
+}
+
 export async function searchSpotifyTracks(query) {
   const q = String(query || "").trim();
   if (!q) return [];
@@ -392,6 +399,7 @@ export async function searchSpotifyTracks(query) {
     artist: (t.artists || []).map((a) => a.name).join(", "),
     album: t.album?.name || "",
     artwork: t.album?.images?.[1]?.url || t.album?.images?.[0]?.url || "",
+    releaseYear: parseReleaseYear(t.album?.release_date),
     spotifyId: t.id,
     spotifyUri: t.uri,
     spotifyUrl: t.external_urls?.spotify || `https://open.spotify.com/track/${t.id}`,
@@ -634,6 +642,7 @@ function mapItunesResults(items) {
       artist: item.artistName,
       album: item.collectionName || "",
       artwork: (item.artworkUrl100 || "").replace("100x100bb", "300x300bb"),
+      releaseYear: parseReleaseYear(item.releaseDate),
       previewUrl: item.previewUrl || "",
       durationMs: item.trackTimeMillis || 0,
       source: "catalog",

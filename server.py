@@ -169,11 +169,14 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                     art = item.get("artworkUrl100") or ""
                     if art:
                         art = art.replace("100x100bb", "300x300bb")
+                    rel_date = str(item.get("releaseDate") or "")
+                    rel_year = int(rel_date[:4]) if len(rel_date) >= 4 and rel_date[:4].isdigit() else None
                     tracks.append({
                         "title": title,
                         "artist": artist,
                         "album": item.get("collectionName") or "",
                         "artwork": art,
+                        "releaseYear": rel_year,
                         "previewUrl": item.get("previewUrl") or "",
                         "durationMs": item.get("trackTimeMillis") or 0,
                         "source": "catalog",
@@ -322,6 +325,7 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                             "artist": artist,
                             "album": str(slip.get("album", ""))[:120],
                             "artwork": str(slip.get("artwork", ""))[:500],
+                            "releaseYear": int(slip["releaseYear"]) if str(slip.get("releaseYear", "")).isdigit() else None,
                             "spotifyId": str(slip.get("spotifyId", ""))[:64],
                             "spotifyUri": str(slip.get("spotifyUri", ""))[:96],
                             "spotifyUrl": str(slip.get("spotifyUrl", ""))[:200],
@@ -333,16 +337,25 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                 if action == "vote":
                     voter_id = str(body.get("voterId", ""))
                     guessed_id = str(body.get("guessedPlayerId", ""))
-                    if not voter_id or not guessed_id:
-                        self.send_json(400, {"error": "Voter and guess are required"})
+                    if not voter_id:
+                        self.send_json(400, {"error": "Voter ID is required"})
                         return
-                    room["votes"][voter_id] = guessed_id
+                    room["votes"][voter_id] = {
+                        "guessedPlayerId": guessed_id,
+                        "yearGuess": body.get("yearGuess"),
+                        "timelineSlot": body.get("timelineSlot"),
+                        "doubleDown": bool(body.get("doubleDown")),
+                    }
                     self.send_json(200, {"ok": True, "room": build_player_view(room, voter_id)})
                     return
 
                 if action == "sync":
-                    # Host pushes authoritative game phase/round/players/scores
-                    for key in ("phase", "songsPerPlayer", "hideTitleUntilReveal", "players", "currentRound", "scores"):
+                    # Host pushes authoritative game phase/round/players/scores/mode
+                    for key in (
+                        "phase", "gameVariant", "hitsterMode", "timerSeconds", "doubleDownEnabled",
+                        "songsPerPlayer", "hideTitleUntilReveal", "players", "currentRound",
+                        "scores", "doubleDownChips", "timelines", "roundStartedAt", "mrWhite"
+                    ):
                         if key in body:
                             room[key] = body[key]
                     if body.get("clearVotes"):
@@ -359,7 +372,7 @@ class SongPotHandler(SimpleHTTPRequestHandler):
 
 
 def build_player_view(room, player_id):
-    """Return a sanitized room view for a phone player so secret owners stay hidden."""
+    """Return a sanitized room view for a phone player so secret owners & Mr. White stay hidden."""
     counts = {}
     my_slips = []
     for s in room.get("submissions", []):
@@ -368,6 +381,10 @@ def build_player_view(room, player_id):
         if pid == player_id:
             my_slips.append(s)
 
+    game_variant = room.get("gameVariant", "classic")
+    mr_white_data = room.get("mrWhite") or {}
+    is_mr_white = game_variant == "mr_white" and mr_white_data.get("mrWhiteId") == player_id
+
     current_round = room.get("currentRound")
     safe_round = None
     if current_round:
@@ -375,28 +392,53 @@ def build_player_view(room, player_id):
         safe_round = {
             "roundNumber": current_round.get("roundNumber"),
             "totalRounds": current_round.get("totalRounds"),
-            "drawerId": current_round.get("drawerId"),
-            "drawerName": current_round.get("drawerName"),
-            "slipDrawn": bool(current_round.get("slipDrawn")),
+            "subPhase": current_round.get("subPhase", "playing"),
+            "slipDrawn": bool(current_round.get("slipDrawn", True)),
             "revealed": revealed,
             "isMySong": current_round.get("ownerId") == player_id,
-            "ownerId": current_round.get("ownerId") if revealed else None,
-            "ownerName": current_round.get("ownerName") if revealed else None,
-            "title": current_round.get("title") if (revealed or not room.get("hideTitleUntilReveal")) else "Mystery Track",
+            "ownerId": current_round.get("ownerId") if (revealed or current_round.get("showOwner")) else None,
+            "ownerName": current_round.get("ownerName") if (revealed or current_round.get("showOwner")) else None,
+            "releaseYear": current_round.get("releaseYear") if revealed else None,
+            "title": current_round.get("title") if (revealed or not room.get("hideTitleUntilReveal")) else "Mystery track",
             "artist": current_round.get("artist") if (revealed or not room.get("hideTitleUntilReveal")) else "Listen closely",
             "artwork": current_round.get("artwork") if (revealed or not room.get("hideTitleUntilReveal")) else "",
+            "accusedName": current_round.get("accusedName") if revealed else None,
+            "mrWhiteName": current_round.get("mrWhiteName") if revealed else None,
+            "caughtMrWhite": current_round.get("caughtMrWhite") if revealed else False,
+            "mrWhiteTheme": mr_white_data.get("theme") if revealed else None,
         }
+
+    raw_vote = room.get("votes", {}).get(player_id)
+    if isinstance(raw_vote, dict):
+        my_vote = raw_vote.get("guessedPlayerId")
+        my_vote_meta = raw_vote
+    else:
+        my_vote = raw_vote
+        my_vote_meta = {"guessedPlayerId": raw_vote} if raw_vote else {}
+
+    timelines = room.get("timelines") or {}
+    chips = room.get("doubleDownChips") or {}
 
     return {
         "code": room.get("code"),
         "phase": room.get("phase"),
-        "songsPerPlayer": room.get("songsPerPlayer"),
-        "hideTitleUntilReveal": room.get("hideTitleUntilReveal"),
+        "gameVariant": game_variant,
+        "hitsterMode": room.get("hitsterMode", "off"),
+        "timerSeconds": room.get("timerSeconds", 0),
+        "doubleDownEnabled": bool(room.get("doubleDownEnabled", False)),
+        "roundStartedAt": room.get("roundStartedAt"),
+        "songsPerPlayer": 1 if game_variant == "mr_white" else room.get("songsPerPlayer", 2),
+        "hideTitleUntilReveal": room.get("hideTitleUntilReveal", False),
         "players": room.get("players", []),
         "submissionCounts": counts,
         "mySlips": my_slips,
+        "myTimeline": timelines.get(player_id) or [{"id": "anchor_2000", "title": "Millennium Anchor", "artist": "Starter card", "year": 2000, "isAnchor": True}],
+        "myChips": chips.get(player_id, 2),
+        "isMrWhite": is_mr_white,
+        "secretTheme": None if is_mr_white else mr_white_data.get("theme"),
         "currentRound": safe_round,
-        "myVote": room.get("votes", {}).get(player_id),
+        "myVote": my_vote,
+        "myVoteMeta": my_vote_meta,
         "voteCount": len(room.get("votes", {})),
         "scores": room.get("scores", {}),
         "version": room.get("version", 1),
