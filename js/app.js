@@ -24,6 +24,7 @@ import {
   revealCurrentRound,
   saveGameState,
   startCollectionPhase,
+  uid,
 } from "./game-state.js";
 import {
   beginSpotifyLogin,
@@ -39,20 +40,19 @@ import {
   getSpotifyProfile,
   getValidAccessToken,
   handleSpotifyCallbackIfPresent,
+  isFileProtocol,
   isUsingLocalhostInsteadOfLoopback,
   pauseOnSpotifyDevice,
   playOnSpotifyDevice,
   searchTracksUnified,
 } from "./spotify.js";
 import {
-  createClubRoom,
-  fetchHostRoom,
-  fetchPlayerRoomView,
+  KahootRoomHost,
+  KahootRoomPlayer,
+  buildJoinUrl,
   fetchServerInfo,
-  joinClubRoomAsPlayer,
-  submitPlayerSlips,
-  submitPlayerVote,
-  syncHostRoom,
+  formatPinDisplay,
+  normalizePin,
 } from "./room-sync.js";
 import { renderQRSvg } from "./qr.js";
 import {
@@ -77,21 +77,28 @@ const runtime = {
   spotifyDevices: [],
   selectedDeviceId: "",
   spotifyPlaying: false,
+  spotifyAuthBusy: false,
   searchResults: [],
   searchLoading: false,
   searchQuery: "",
   manualEntryOpen: false,
   playlistBusy: false,
-  // Host room polling
-  hostPollTimer: null,
-  // Phone player mode (?join=XXXX)
+  // Lobby view toggle: "host" | "join" (Kahoot-style PIN entry right on home screen)
+  lobbyView: "host",
+  roomOpening: false,
+  roomTransport: "",
+  roomHost: null,
+  localHostPollTimer: null,
+  // Phone / PIN player mode (?pin=123456 or Join with PIN tab)
   isPhoneClient: false,
-  phoneRoomCode: "",
+  phoneRoomPin: "",
+  phoneJoining: false,
+  phoneDisconnected: false,
   phonePlayerId: sessionStorage.getItem("songpot_phone_pid") || "",
   phonePlayerName: sessionStorage.getItem("songpot_phone_name") || "",
   phoneRoomView: null,
   phoneDraftSlips: [],
-  phonePollTimer: null,
+  phoneClient: null,
 };
 
 const dom = {
@@ -133,14 +140,15 @@ function showToast(message, variant = "default") {
   dom.toastRegion.appendChild(el);
   window.setTimeout(() => {
     el.remove();
-  }, 3600);
+  }, 3800);
 }
 
-function persistAndRender() {
+function persistAndRender({ clearVotes = false, clearSubmissions = false } = {}) {
   saveGameState(state);
   render();
-  if (state.mode === "room" && state.roomCode) {
-    pushHostStateToRoom().catch(() => {});
+  if (state.mode === "room" && runtime.roomHost && state.roomCode) {
+    runtime.roomHost.broadcastState();
+    syncHostMirrorToLocal({ clearVotes, clearSubmissions }).catch(() => {});
   }
 }
 
@@ -164,7 +172,8 @@ function updateTopbarNav() {
   const mappedPhase = state.phase === "pot_ready" ? "collect" : state.phase;
   const activeIdx = phaseOrder.indexOf(mappedPhase);
 
-  dom.phaseNav.classList.toggle("hidden", runtime.isPhoneClient);
+  const inPlayerJoinMode = runtime.isPhoneClient || (state.phase === "lobby" && runtime.lobbyView === "join");
+  dom.phaseNav.classList.toggle("hidden", inPlayerJoinMode);
   dom.btnResetGame.classList.toggle("hidden", runtime.isPhoneClient || state.phase === "lobby");
 
   dom.phaseNav.querySelectorAll(".phase-item").forEach((item) => {
@@ -180,25 +189,23 @@ function updateTopbarNav() {
 
 async function init() {
   updateMuteUi();
+  updateSpotifyButtonUi();
 
-  // Check if opened as a club phone client (?join=CODE)
+  // Check if opened from a Kahoot QR code (?pin=482917 or legacy ?join=ABCD)
   const params = new URLSearchParams(window.location.search);
-  const joinCode = (params.get("join") || "").trim().toUpperCase();
-  if (joinCode) {
+  const urlPin = normalizePin(params.get("pin") || params.get("join") || "");
+  if (urlPin) {
     runtime.isPhoneClient = true;
-    runtime.phoneRoomCode = joinCode;
+    runtime.phoneRoomPin = urlPin;
     dom.btnOpenSpotify.classList.add("hidden");
     render();
-    if (runtime.phonePlayerId) {
-      startPhonePolling();
-    }
     return;
   }
 
-  // Fetch local server info (LAN IP + callback URI)
+  // Opportunistically fetch local server.py info if running locally
   runtime.serverInfo = await fetchServerInfo();
 
-  // Handle Spotify PKCE OAuth callback if returning from accounts.spotify.com
+  // Handle same-tab Spotify PKCE callback if returning from callback.html redirect
   const cb = await handleSpotifyCallbackIfPresent();
   if (cb.handled) {
     if (cb.ok) {
@@ -208,12 +215,13 @@ async function init() {
     }
   }
 
-  // Restore active Spotify session if present
   await refreshSpotifyConnection();
 
-  // Resume host room polling if returning to an active room
-  if (state.mode === "room" && state.roomCode) {
-    startHostPolling();
+  // If returning to a stale saved room session where PeerJS isn't open anymore, reset roomCode cleanly
+  if (state.mode === "room" && state.phase === "collect" && !runtime.roomHost) {
+    state.phase = "lobby";
+    state.roomCode = null;
+    saveGameState(state);
   }
 
   render();
@@ -259,20 +267,31 @@ async function refreshSpotifyDevices() {
    ========================================================================== */
 
 dom.btnBrandHome.addEventListener("click", () => {
-  if (runtime.isPhoneClient) return;
-  if (state.phase === "lobby") return;
+  if (runtime.isPhoneClient) {
+    if (window.confirm("Leave this game room and return to the start screen?")) {
+      leavePhoneRoom();
+    }
+    return;
+  }
+  if (state.phase === "lobby") {
+    runtime.lobbyView = "host";
+    render();
+    return;
+  }
   if (window.confirm("Return to club setup? Current round progress will be cleared.")) {
-    stopHostPolling();
+    closeHostRoom();
     resetForRematch(state);
+    state.roomCode = null;
     persistAndRender();
   }
 });
 
 dom.btnResetGame.addEventListener("click", () => {
   if (window.confirm("Start a brand new club night?")) {
-    stopHostPolling();
+    closeHostRoom();
     clearSavedGameState();
     state = createInitialState();
+    runtime.lobbyView = "host";
     render();
     showToast("Ready for a fresh club night.");
   }
@@ -304,7 +323,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ==========================================================================
-   Spotify Modal
+   Spotify Modal (Popup Callback Window + Static Callback Ready)
    ========================================================================== */
 
 function openSpotifyModal() {
@@ -318,8 +337,9 @@ function closeSpotifyModal() {
 
 function renderSpotifyModalBody() {
   const savedId = getSavedClientId();
-  const redirectUri = runtime.serverInfo?.spotifyCallbackUri || getRedirectUri();
+  const redirectUri = getRedirectUri();
   const onLocalhost = isUsingLocalhostInsteadOfLoopback();
+  const onFile = isFileProtocol();
 
   if (runtime.spotifyConnected && runtime.spotifyProfile) {
     const devicesHtml = runtime.spotifyDevices.length
@@ -396,6 +416,13 @@ function renderSpotifyModalBody() {
 
   dom.spotifyModalBody.innerHTML = `
     ${
+      onFile
+        ? `<div class="notice-banner">
+            You opened SongPot directly from a file folder. Start <strong>python server.py</strong> and open <strong>http://127.0.0.1:8080</strong> (or deploy to GitHub Pages) to sign in with Spotify.
+          </div>`
+        : ""
+    }
+    ${
       onLocalhost
         ? `<div class="notice-banner">
             Spotify requires <strong>127.0.0.1</strong> instead of <strong>localhost</strong> for local sign-in.
@@ -406,13 +433,13 @@ function renderSpotifyModalBody() {
         : ""
     }
     <p>Connect your Spotify account for live Spotify track search, one-tap playback on your club speaker, and automatic shuffled Spotify playlist export.</p>
-    <p class="small-note">No Spotify app yet? SongPot still works right away with Hitster-style QR codes, pasted Spotify links, embedded players, and song search.</p>
+    <p class="small-note">No Spotify app yet? SongPot still works right away with Hitster-style QR codes, pasted Spotify links, embedded players, and live song search.</p>
 
     <div class="section-block">
       <h3>Quick one-time setup</h3>
       <ol class="small-note" style="padding-left: 20px; margin: 8px 0 14px; display: flex; flex-direction: column; gap: 6px;">
-        <li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Developer Dashboard</a> and click <strong>Create app</strong>.</li>
-        <li>Paste this exact Redirect URI into your app settings (select Web API):</li>
+        <li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Developer Dashboard</a> and click <strong>Create app</strong> (select Web API).</li>
+        <li>Paste this exact Redirect URI into your Spotify app settings and click <strong>Save</strong>:</li>
       </ol>
       <div class="code-copy-box">
         <span id="redirect-uri-text">${esc(redirectUri)}</span>
@@ -424,7 +451,9 @@ function renderSpotifyModalBody() {
           <label for="spotify-client-id">Spotify Client ID</label>
           <input type="text" id="spotify-client-id" class="text-input" placeholder="Paste your 32-character Client ID" value="${esc(savedId)}" autocomplete="off" required />
         </div>
-        <button type="submit" class="btn-primary btn-block">Sign in with Spotify</button>
+        <button type="submit" class="btn-primary btn-block" ${runtime.spotifyAuthBusy || onFile ? "disabled" : ""}>
+          ${runtime.spotifyAuthBusy ? "Waiting for Spotify window..." : "Sign in with Spotify"}
+        </button>
       </form>
     </div>
   `;
@@ -441,10 +470,20 @@ function renderSpotifyModalBody() {
   dom.spotifyModalBody.querySelector("#spotify-login-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const id = dom.spotifyModalBody.querySelector("#spotify-client-id").value.trim();
+    runtime.spotifyAuthBusy = true;
+    renderSpotifyModalBody();
     try {
-      await beginSpotifyLogin(id);
+      const res = await beginSpotifyLogin(id);
+      if (res?.ok) {
+        await refreshSpotifyConnection();
+        showToast("Connected to Spotify!", "success");
+        render();
+      }
     } catch (err) {
-      showToast(err.message || "Could not start Spotify login.", "error");
+      showToast(err.message || "Could not complete Spotify sign-in.", "error");
+    } finally {
+      runtime.spotifyAuthBusy = false;
+      renderSpotifyModalBody();
     }
   });
 }
@@ -527,117 +566,220 @@ function closeScoreboardModal() {
 }
 
 /* ==========================================================================
-   Host <-> Multi-Phone LAN Room Sync
+   Host Kahoot-Style PIN Room Engine (PeerJS WebRTC + Optional Local Mirror)
    ========================================================================== */
 
-async function ensureHostRoomCreated() {
-  if (state.roomCode) return state.roomCode;
-  const created = await createClubRoom({
-    songsPerPlayer: state.songsPerPlayer,
-    hideTitleUntilReveal: state.hideTitleUntilReveal,
-    players: state.players,
-  });
-  state.roomCode = created.code;
-  saveGameState(state);
-  startHostPolling();
-  return created.code;
-}
+function buildSanitizedPlayerView(playerId) {
+  const counts = {};
+  const mySlips = [];
+  for (const s of state.slips) {
+    counts[s.playerId] = (counts[s.playerId] || 0) + 1;
+    if (s.playerId === playerId) mySlips.push(s);
+  }
 
-async function pushHostStateToRoom({ clearVotes = false, clearSubmissions = false } = {}) {
-  if (!state.roomCode) return;
-  const slip = state.phase === "round" ? getCurrentSlip(state) : null;
-  const drawer = state.phase === "round" ? getCurrentDrawer(state) : null;
-  const owner = slip ? getPlayerById(state, slip.playerId) : null;
+  let safeRound = null;
+  if (state.phase === "round") {
+    const slip = getCurrentSlip(state);
+    const drawer = getCurrentDrawer(state);
+    const owner = slip ? getPlayerById(state, slip.playerId) : null;
+    if (slip) {
+      const revealed = state.roundSubPhase === "reveal";
+      const latest = revealed ? state.roundHistory[state.roundHistory.length - 1] : null;
+      const myEntry = latest?.voteBreakdown?.find((v) => v.voterId === playerId) || null;
+      safeRound = {
+        roundNumber: state.roundIndex + 1,
+        totalRounds: state.potOrder.length,
+        drawerId: drawer?.id || null,
+        drawerName: drawer?.name || "",
+        slipDrawn: state.roundSubPhase !== "draw",
+        revealed,
+        isMySong: slip.playerId === playerId,
+        ownerId: revealed ? slip.playerId : null,
+        ownerName: revealed ? owner?.name || "" : null,
+        myGuessCorrect: Boolean(myEntry?.isCorrect),
+        sneakyBonusEarned: Boolean(revealed && slip.playerId === playerId && latest?.sneakyAwarded),
+        title: revealed || !state.hideTitleUntilReveal ? slip.title : "Mystery slip",
+        artist: revealed || !state.hideTitleUntilReveal ? slip.artist : "Listen closely",
+        artwork: revealed || !state.hideTitleUntilReveal ? slip.artwork || "" : "",
+      };
+    }
+  }
 
-  const currentRound =
-    state.phase === "round" && slip
-      ? {
-          roundNumber: state.roundIndex + 1,
-          totalRounds: state.potOrder.length,
-          drawerId: drawer?.id || null,
-          drawerName: drawer?.name || "",
-          slipDrawn: state.roundSubPhase !== "draw",
-          revealed: state.roundSubPhase === "reveal",
-          ownerId: slip.playerId,
-          ownerName: owner?.name || "",
-          title: slip.title,
-          artist: slip.artist,
-          artwork: slip.artwork || "",
-        }
-      : null;
-
-  await syncHostRoom(state.roomCode, {
+  return {
+    code: state.roomCode,
     phase: state.phase,
     songsPerPlayer: state.songsPerPlayer,
     hideTitleUntilReveal: state.hideTitleUntilReveal,
     players: state.players,
-    currentRound,
+    submissionCounts: counts,
+    mySlips,
+    currentRound: safeRound,
+    myVote: state.currentVotes[playerId] || null,
+    voteCount: Object.keys(state.currentVotes).length,
     scores: state.scores,
-    clearVotes,
-    clearSubmissions,
-  });
+  };
 }
 
-function startHostPolling() {
-  stopHostPolling();
-  if (!state.roomCode) return;
-  runtime.hostPollTimer = window.setInterval(async () => {
-    if (!state.roomCode || state.mode !== "room") return;
-    try {
-      const room = await fetchHostRoom(state.roomCode);
-      let changed = false;
+async function openKahootHostRoom() {
+  closeHostRoom();
+  runtime.roomOpening = true;
+  render();
 
-      // Merge newly joined phone players
-      for (const rp of room.players || []) {
-        if (!state.players.some((p) => p.id === rp.id)) {
-          state.players.push({
-            id: rp.id,
-            name: rp.name,
-            color: rp.color || PLAYER_COLORS[state.players.length % PLAYER_COLORS.length],
-          });
-          state.scores[rp.id] = state.scores[rp.id] || 0;
-          changed = true;
-        }
+  const host = new KahootRoomHost({
+    buildPlayerView: (playerId) => buildSanitizedPlayerView(playerId),
+    onPlayerJoin: ({ name, color, playerId }) => {
+      const cleanName = String(name || "").trim().slice(0, 28);
+      if (!cleanName) return null;
+
+      let existing =
+        (playerId && state.players.find((p) => p.id === playerId)) ||
+        state.players.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+
+      if (!existing) {
+        existing = {
+          id: uid("p"),
+          name: cleanName,
+          color: color || PLAYER_COLORS[state.players.length % PLAYER_COLORS.length],
+        };
+        state.players.push(existing);
+        state.scores[existing.id] = state.scores[existing.id] || 0;
+        playSlipDrop();
+        showToast(`${cleanName} joined the room!`, "success");
       }
-
-      // Merge phone song submissions during lobby/collect
-      if ((state.phase === "lobby" || state.phase === "collect") && Array.isArray(room.submissions)) {
-        const phonePlayerIds = new Set(room.submissions.map((s) => s.playerId));
-        if (phonePlayerIds.size > 0) {
-          const kept = state.slips.filter((s) => !phonePlayerIds.has(s.playerId));
-          const merged = [...kept, ...room.submissions];
-          if (JSON.stringify(merged) !== JSON.stringify(state.slips)) {
-            state.slips = merged;
-            changed = true;
-          }
-        }
+      saveGameState(state);
+      render();
+      return existing;
+    },
+    onPlayerSubmit: (playerId, slips) => {
+      state.slips = state.slips.filter((s) => s.playerId !== playerId);
+      for (const s of slips.slice(0, state.songsPerPlayer)) {
+        addSlipToPot(state, playerId, s);
       }
-
-      // Merge phone votes during playing phase
-      if (state.phase === "round" && state.roundSubPhase === "playing" && room.votes) {
-        for (const [vid, gid] of Object.entries(room.votes)) {
-          if (state.currentVotes[vid] !== gid) {
-            state.currentVotes[vid] = gid;
-            changed = true;
-          }
-        }
-      }
-
-      if (changed) {
+      playSlipDrop();
+      saveGameState(state);
+      render();
+    },
+    onPlayerVote: (voterId, guessedPlayerId) => {
+      if (state.phase === "round" && state.roundSubPhase === "playing") {
+        castVote(state, voterId, guessedPlayerId);
+        playVoteLock();
         saveGameState(state);
         render();
       }
-    } catch {
-      // Quietly retry on next tick
-    }
-  }, 1500);
+    },
+    onStatusChange: ({ transport }) => {
+      runtime.roomTransport = transport;
+    },
+  });
+
+  try {
+    const res = await host.open(state);
+    runtime.roomHost = host;
+    runtime.roomTransport = res.transport;
+    state.roomCode = res.pin;
+    state.phase = "collect";
+    saveGameState(state);
+    startLocalHostMirrorPolling();
+    showToast(`Room live! Share Game PIN ${formatPinDisplay(res.pin)}.`, "success");
+  } catch (err) {
+    host.close();
+    showToast(err.message || "Could not open room.", "error");
+  } finally {
+    runtime.roomOpening = false;
+    render();
+  }
 }
 
-function stopHostPolling() {
-  if (runtime.hostPollTimer) {
-    window.clearInterval(runtime.hostPollTimer);
-    runtime.hostPollTimer = null;
+async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = false } = {}) {
+  if (!runtime.roomHost || !state.roomCode) return;
+  const slip = state.phase === "round" ? getCurrentSlip(state) : null;
+  const drawer = state.phase === "round" ? getCurrentDrawer(state) : null;
+  const owner = slip ? getPlayerById(state, slip.playerId) : null;
+
+  await runtime.roomHost.syncLocalMirror({
+    phase: state.phase,
+    songsPerPlayer: state.songsPerPlayer,
+    hideTitleUntilReveal: state.hideTitleUntilReveal,
+    players: state.players,
+    scores: state.scores,
+    clearVotes,
+    clearSubmissions,
+    currentRound:
+      state.phase === "round" && slip
+        ? {
+            roundNumber: state.roundIndex + 1,
+            totalRounds: state.potOrder.length,
+            drawerId: drawer?.id || null,
+            drawerName: drawer?.name || "",
+            slipDrawn: state.roundSubPhase !== "draw",
+            revealed: state.roundSubPhase === "reveal",
+            ownerId: slip.playerId,
+            ownerName: owner?.name || "",
+            title: slip.title,
+            artist: slip.artist,
+            artwork: slip.artwork || "",
+          }
+        : null,
+  });
+}
+
+function startLocalHostMirrorPolling() {
+  if (runtime.localHostPollTimer) window.clearInterval(runtime.localHostPollTimer);
+  if (!runtime.serverInfo) return;
+  runtime.localHostPollTimer = window.setInterval(async () => {
+    if (!runtime.roomHost || state.mode !== "room") return;
+    const room = await runtime.roomHost.pollLocalRoom();
+    if (!room) return;
+    let changed = false;
+
+    for (const rp of room.players || []) {
+      if (!state.players.some((p) => p.id === rp.id)) {
+        state.players.push({
+          id: rp.id,
+          name: rp.name,
+          color: rp.color || PLAYER_COLORS[state.players.length % PLAYER_COLORS.length],
+        });
+        state.scores[rp.id] = state.scores[rp.id] || 0;
+        changed = true;
+      }
+    }
+
+    if (state.phase === "collect" && Array.isArray(room.submissions) && room.submissions.length > 0) {
+      const localPids = new Set(room.submissions.map((s) => s.playerId));
+      const kept = state.slips.filter((s) => !localPids.has(s.playerId));
+      const merged = [...kept, ...room.submissions];
+      if (JSON.stringify(merged) !== JSON.stringify(state.slips)) {
+        state.slips = merged;
+        changed = true;
+      }
+    }
+
+    if (state.phase === "round" && state.roundSubPhase === "playing" && room.votes) {
+      for (const [vid, gid] of Object.entries(room.votes)) {
+        if (state.currentVotes[vid] !== gid) {
+          state.currentVotes[vid] = gid;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      saveGameState(state);
+      render();
+    }
+  }, 2000);
+}
+
+function closeHostRoom() {
+  if (runtime.localHostPollTimer) {
+    window.clearInterval(runtime.localHostPollTimer);
+    runtime.localHostPollTimer = null;
   }
+  if (runtime.roomHost) {
+    runtime.roomHost.close();
+    runtime.roomHost = null;
+  }
+  runtime.roomTransport = "";
 }
 
 /* ==========================================================================
@@ -680,8 +822,8 @@ function renderPotVisualHtml(slipCount, maxVisual = 12) {
   const shown = Math.min(slipCount, maxVisual);
   let slipsHtml = "";
   for (let i = 0; i < shown; i++) {
-    const spread = shown <= 1 ? 0 : (i / (shown - 1)) * 2 - 1; // -1..1
-    const rot = (spread * 28 + ((i % 2 === 0 ? 1 : -1) * 4)).toFixed(1);
+    const spread = shown <= 1 ? 0 : (i / (shown - 1)) * 2 - 1;
+    const rot = (spread * 28 + (i % 2 === 0 ? 1 : -1) * 4).toFixed(1);
     const tx = (spread * 44).toFixed(1);
     const ty = (-Math.abs(spread) * 6 - (i % 3) * 5).toFixed(1);
     slipsHtml += `<div class="mini-slip" style="transform: translateX(calc(-50% + ${tx}px)) translateY(${ty}px) rotate(${rot}deg);"></div>`;
@@ -701,14 +843,61 @@ function renderPotVisualHtml(slipCount, maxVisual = 12) {
 }
 
 /* ==========================================================================
-   View 1: Lobby & Club Setup
+   View 1: Lobby (Host a Club Night OR Join with Kahoot Game PIN)
    ========================================================================== */
 
 function renderLobby() {
+  const roleSwitcherHtml = `
+    <div class="role-switcher-wrap">
+      <div class="segmented" role="radiogroup" aria-label="Host or join game">
+        <input type="radio" name="lobbyRole" id="role-host" value="host" ${runtime.lobbyView === "host" ? "checked" : ""} />
+        <label for="role-host">Host a club night</label>
+        <input type="radio" name="lobbyRole" id="role-join" value="join" ${runtime.lobbyView === "join" ? "checked" : ""} />
+        <label for="role-join">Join with Game PIN</label>
+      </div>
+    </div>
+  `;
+
+  if (runtime.lobbyView === "join") {
+    dom.main.innerHTML = `
+      ${roleSwitcherHtml}
+      <section class="handoff-stage" style="margin-top: 8px;">
+        <h1>Join a club room</h1>
+        <p>Enter the 6-digit Game PIN shown on the host screen and your name, just like Kahoot.</p>
+
+        <form id="lobby-pin-join-form" style="display: flex; flex-direction: column; gap: 14px; max-width: 360px; margin: 0 auto; text-align: left;">
+          <div class="field">
+            <label for="join-pin-input">Game PIN</label>
+            <input type="text" id="join-pin-input" class="text-input pin-input" inputmode="numeric" placeholder="482 917" maxlength="9" value="${esc(formatPinDisplay(runtime.phoneRoomPin))}" autocomplete="off" required />
+          </div>
+
+          <div class="field">
+            <label for="join-name-input">Your name</label>
+            <input type="text" id="join-name-input" class="text-input" placeholder="e.g. Sanne" maxlength="28" value="${esc(runtime.phonePlayerName)}" autocomplete="off" required />
+          </div>
+
+          <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>
+            ${runtime.phoneJoining ? "Connecting to room..." : "Join game"}
+          </button>
+        </form>
+      </section>
+    `;
+
+    wireLobbyRoleSwitcher();
+    document.getElementById("lobby-pin-join-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pin = normalizePin(document.getElementById("join-pin-input").value);
+      const name = document.getElementById("join-name-input").value.trim();
+      await connectAsPhonePlayer(pin, name);
+    });
+    return;
+  }
+
   const plannedSlips = state.players.length * state.songsPerPlayer;
   const canStart = state.players.length >= 2 || state.mode === "room";
 
   dom.main.innerHTML = `
+    ${roleSwitcherHtml}
     <section class="workspace-grid">
       <div class="surface-panel">
         <div class="lobby-head">
@@ -740,7 +929,7 @@ function renderLobby() {
                     )
                     .join("")}
                 </ul>`
-              : `<p class="small-note" style="margin-top: 14px;">Add at least 2 players here, or switch to Club Wi-Fi phones so everyone joins from their own phone.</p>`
+              : `<p class="small-note" style="margin-top: 14px;">Add at least 2 players here, or choose Phone room below to host a live Game PIN &amp; QR code.</p>`
           }
         </div>
 
@@ -812,20 +1001,30 @@ function renderLobby() {
             ${
               state.players.length > 0
                 ? `${state.players.length} ${state.players.length === 1 ? "player" : "players"}, ${plannedSlips} slips planned`
-                : "Your song pot is empty"
+                : state.mode === "room"
+                  ? "Host a live Game PIN room"
+                  : "Your song pot is empty"
             }
           </div>
           <p class="small-note" style="margin-top: 6px;">
             ${
-              runtime.spotifyConnected
-                ? "Spotify is connected for live search, speaker playback, and playlist export."
-                : "Play right away with Hitster-style QR codes and links, or connect Spotify above for full playback and playlist export."
+              state.mode === "room"
+                ? "Generates a 6-digit Kahoot-style Game PIN and QR code so players join straight from their phones."
+                : runtime.spotifyConnected
+                  ? "Spotify is connected for live search, speaker playback, and playlist export."
+                  : "Play right away with Hitster-style QR codes and links, or connect Spotify above for full playback and playlist export."
             }
           </p>
         </div>
 
-        <button type="button" class="btn-primary btn-block" id="btn-start-collect" ${canStart ? "" : "disabled"}>
-          ${state.mode === "room" ? "Open club room & QR code" : "Start filling the pot"}
+        <button type="button" class="btn-primary btn-block" id="btn-start-collect" ${canStart && !runtime.roomOpening ? "" : "disabled"}>
+          ${
+            runtime.roomOpening
+              ? "Opening live room..."
+              : state.mode === "room"
+                ? "Host room & get Game PIN"
+                : "Start filling the pot"
+          }
         </button>
 
         <button type="button" class="text-btn" id="btn-load-demo">
@@ -835,7 +1034,8 @@ function renderLobby() {
     </section>
   `;
 
-  // Wire lobby listeners
+  wireLobbyRoleSwitcher();
+
   const form = document.getElementById("add-player-form");
   const nameInput = document.getElementById("player-name-input");
   form.addEventListener("submit", (e) => {
@@ -890,15 +1090,7 @@ function renderLobby() {
 
   document.getElementById("btn-start-collect")?.addEventListener("click", async () => {
     if (state.mode === "room") {
-      try {
-        await ensureHostRoomCreated();
-        state.phase = "collect";
-        await pushHostStateToRoom();
-        saveGameState(state);
-        render();
-      } catch (err) {
-        showToast(err.message || "Could not open local Wi-Fi room.", "error");
-      }
+      await openKahootHostRoom();
       return;
     }
     const res = startCollectionPhase(state);
@@ -912,7 +1104,7 @@ function renderLobby() {
   });
 
   document.getElementById("btn-load-demo")?.addEventListener("click", () => {
-    stopHostPolling();
+    closeHostRoom();
     state = buildDemoClubState();
     playSlipDrop();
     saveGameState(state);
@@ -921,8 +1113,17 @@ function renderLobby() {
   });
 }
 
+function wireLobbyRoleSwitcher() {
+  dom.main.querySelectorAll('input[name="lobbyRole"]').forEach((r) => {
+    r.addEventListener("change", (e) => {
+      runtime.lobbyView = e.target.value;
+      render();
+    });
+  });
+}
+
 /* ==========================================================================
-   View 2: Fill the Pot (Pass-the-Pot Privacy Screen OR Multi-Phone QR Room)
+   View 2: Fill the Pot (Pass-the-Pot OR Kahoot PIN Room Lobby)
    ========================================================================== */
 
 function renderCollect() {
@@ -942,7 +1143,6 @@ function renderCollect() {
     return;
   }
 
-  // Privacy handoff curtain
   if (!state.collectPrivacyOpen) {
     dom.main.innerHTML = `
       <section class="handoff-stage">
@@ -1186,15 +1386,24 @@ function wireSongEntryListeners(playerId, onAdded) {
 }
 
 function renderCollectRoomHost() {
-  const baseUrl = runtime.serverInfo?.lanUrl || window.location.origin;
-  const joinUrl = `${baseUrl}/?join=${state.roomCode}`;
-  const qrSvg = renderQRSvg(joinUrl, { ariaLabel: `Join club room ${state.roomCode}` });
+  const pinFormatted = formatPinDisplay(state.roomCode);
+  const joinUrl = buildJoinUrl(state.roomCode, runtime.serverInfo);
+  const qrSvg = renderQRSvg(joinUrl, { ariaLabel: `Join SongPot room PIN ${pinFormatted}` });
+  const isLocalHost = window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
 
   dom.main.innerHTML = `
     <section class="workspace-grid">
       <div class="surface-panel">
-        <h1>Players join &amp; drop songs</h1>
-        <p>Have everyone scan this QR code on the club Wi-Fi. Each person joins with their name and secretly drops ${state.songsPerPlayer} ${state.songsPerPlayer === 1 ? "song" : "songs"} into the pot.</p>
+        <h1>Join with Game PIN or QR code</h1>
+        <p>Players scan the QR code or open SongPot on their phone, tap <strong>Join with Game PIN</strong>, enter <strong>${esc(pinFormatted)}</strong>, and secretly drop ${state.songsPerPlayer} ${state.songsPerPlayer === 1 ? "song" : "songs"} into the pot.</p>
+
+        ${
+          isLocalHost
+            ? `<div class="notice-banner" style="margin-top: 14px;">
+                Hosting on your laptop right now. For phones on 4G/5G or strict club Wi-Fi, enable GitHub Pages on your repository so everyone opens the same HTTPS link and joins with the PIN from anywhere.
+              </div>`
+            : ""
+        }
 
         <div class="section-block">
           <h2>Connected players (${state.players.length})</h2>
@@ -1216,17 +1425,20 @@ function renderCollectRoomHost() {
                     })
                     .join("")}
                 </ul>`
-              : `<p class="small-note" style="margin-top: 8px;">Waiting for the first phone to scan in...</p>`
+              : `<p class="small-note" style="margin-top: 8px;">Waiting for the first player to enter PIN ${esc(pinFormatted)}...</p>`
           }
         </div>
       </div>
 
       <aside class="surface-panel pot-stage">
-        <div class="qr-large">${qrSvg}</div>
-        <div>
-          <div class="pot-count-readout">Room ${esc(state.roomCode)}</div>
-          <p class="small-note" style="margin-top: 6px; word-break: break-all;">${esc(joinUrl)}</p>
+        <div class="pin-hero-box">
+          <div class="pin-label">Game PIN</div>
+          <div class="pin-digits">${esc(pinFormatted)}</div>
+          <button type="button" class="text-btn" id="btn-copy-pin" style="margin-top: 6px;">Copy PIN &amp; join link</button>
         </div>
+
+        <div class="qr-large">${qrSvg}</div>
+        <p class="small-note" style="word-break: break-all;">${esc(joinUrl)}</p>
 
         <p class="small-note">${state.slips.length} secret ${state.slips.length === 1 ? "slip" : "slips"} in the pot so far.</p>
 
@@ -1236,6 +1448,15 @@ function renderCollectRoomHost() {
       </aside>
     </section>
   `;
+
+  document.getElementById("btn-copy-pin")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(`Join SongPot! PIN: ${pinFormatted} — ${joinUrl}`);
+      showToast("Game PIN and link copied.", "success");
+    } catch {
+      showToast(`Game PIN: ${pinFormatted}`);
+    }
+  });
 
   document.getElementById("btn-seal-room-pot")?.addEventListener("click", () => {
     const res = finalizeAndShufflePot(state);
@@ -1249,7 +1470,7 @@ function renderCollectRoomHost() {
 }
 
 /* ==========================================================================
-   View 3: Pot Ready (Shuffled & Optional Spotify Playlist Creation)
+   View 3: Pot Ready
    ========================================================================== */
 
 function renderPotReady() {
@@ -1300,11 +1521,12 @@ function renderRound() {
   }
 
   const remainingInPot = state.potOrder.length - state.roundIndex;
+  const pinBadgeText = state.mode === "room" && state.roomCode ? ` · PIN ${formatPinDisplay(state.roomCode)}` : "";
 
   if (state.roundSubPhase === "draw") {
     dom.main.innerHTML = `
       <section class="handoff-stage" style="max-width: 620px;">
-        <p class="small-note" style="margin: 0 auto 14px;">Round ${state.roundIndex + 1} of ${state.potOrder.length} · ${remainingInPot} ${remainingInPot === 1 ? "slip" : "slips"} left in pot</p>
+        <p class="small-note" style="margin: 0 auto 14px;">Round ${state.roundIndex + 1} of ${state.potOrder.length} · ${remainingInPot} ${remainingInPot === 1 ? "slip" : "slips"} left${esc(pinBadgeText)}</p>
         ${renderPotVisualHtml(remainingInPot)}
         <h1 style="margin-top: 10px;">The pot is with ${esc(drawer.name)}</h1>
         <p>Reach in and pull out one folded paper slip to spin on Spotify.</p>
@@ -1315,15 +1537,11 @@ function renderRound() {
       </section>
     `;
 
-    document.getElementById("btn-draw-slip").addEventListener("click", async () => {
+    document.getElementById("btn-draw-slip").addEventListener("click", () => {
       playPaperDraw();
       drawCurrentSlip(state);
       runtime.spotifyPlaying = false;
-      saveGameState(state);
-      if (state.mode === "room" && state.roomCode) {
-        await pushHostStateToRoom({ clearVotes: true }).catch(() => {});
-      }
-      render();
+      persistAndRender({ clearVotes: true });
     });
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
@@ -1331,14 +1549,14 @@ function renderRound() {
   }
 
   if (state.roundSubPhase === "playing") {
-    renderRoundPlaying(slip, drawer);
+    renderRoundPlaying(slip, drawer, pinBadgeText);
     return;
   }
 
   renderRoundReveal(slip, drawer);
 }
 
-function renderRoundPlaying(slip, drawer) {
+function renderRoundPlaying(slip, drawer, pinBadgeText) {
   const blind = state.hideTitleUntilReveal;
   const spotifyOpenUrl = buildSpotifyOpenUrl(slip);
   const spotifyAppLink = buildSpotifyAppDeepLink(slip);
@@ -1348,7 +1566,7 @@ function renderRoundPlaying(slip, drawer) {
 
   dom.main.innerHTML = `
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap;">
-      <p class="small-note" style="margin: 0;">Round ${state.roundIndex + 1} of ${state.potOrder.length} · Drawn by <strong>${esc(drawer.name)}</strong></p>
+      <p class="small-note" style="margin: 0;">Round ${state.roundIndex + 1} of ${state.potOrder.length} · Drawn by <strong>${esc(drawer.name)}</strong>${esc(pinBadgeText)}</p>
       <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
     </div>
 
@@ -1446,7 +1664,6 @@ function renderRoundPlaying(slip, drawer) {
     </section>
   `;
 
-  // Wire playback controls
   document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
 
   document.getElementById("stage-device-select")?.addEventListener("change", (e) => {
@@ -1501,7 +1718,7 @@ function renderRoundPlaying(slip, drawer) {
     }
   });
 
-  wireVotingListeners(slip);
+  wireVotingListeners();
 
   document.getElementById("btn-reveal-owner")?.addEventListener("click", () => {
     revealCurrentRound(state);
@@ -1511,10 +1728,9 @@ function renderRoundPlaying(slip, drawer) {
 }
 
 function renderVotingAreaHtml(slip) {
-  // Multi-Phone Room mode shows live phone status + optional host override select
   if (state.mode === "room") {
     return `
-      <p class="small-note" style="margin-bottom: 12px;">Players are voting from their phones right now. You can also record a vote here if someone's screen locked.</p>
+      <p class="small-note" style="margin-bottom: 12px;">Players are voting on their phones right now. You can also record a vote here if someone's phone locked.</p>
       <div class="voter-rows">
         ${state.players
           .map((voter) => {
@@ -1541,7 +1757,6 @@ function renderVotingAreaHtml(slip) {
     `;
   }
 
-  // Pass-the-Pot: Secret Pass-Around voting
   if (state.votingStyle === "secret") {
     const voter = state.players[state.secretVoterIndex];
     if (!voter) {
@@ -1587,7 +1802,6 @@ function renderVotingAreaHtml(slip) {
     `;
   }
 
-  // Pass-the-Pot: Quick Table Tally (fast dropdown per player)
   return `
     <div class="voter-rows">
       ${state.players
@@ -1772,7 +1986,6 @@ function renderFinished() {
   const winner = board[0];
   const awards = computeClubAwards(state);
 
-  // Order podium visually: 2nd, 1st, 3rd on desktop
   const podiumSlots = [
     board[1] ? { rank: "2nd place", player: board[1], first: false } : null,
     board[0] ? { rank: "Club champion", player: board[0], first: true } : null,
@@ -1901,52 +2114,119 @@ function renderFinished() {
     }
   });
 
-  document.getElementById("btn-play-rematch")?.addEventListener("click", async () => {
+  document.getElementById("btn-play-rematch")?.addEventListener("click", () => {
     resetForRematch(state);
-    saveGameState(state);
-    if (state.mode === "room" && state.roomCode) {
-      await pushHostStateToRoom({ clearVotes: true, clearSubmissions: true }).catch(() => {});
+    if (state.mode === "room" && runtime.roomHost) {
+      state.phase = "collect";
     }
-    render();
+    persistAndRender({ clearVotes: true, clearSubmissions: true });
   });
 }
 
 /* ==========================================================================
-   Phone Client View (?join=ROOMCODE on Club Wi-Fi)
+   Kahoot Phone Client View (Joined via Game PIN or QR Code)
    ========================================================================== */
 
-function startPhonePolling() {
-  if (runtime.phonePollTimer) window.clearInterval(runtime.phonePollTimer);
-  const poll = async () => {
-    if (!runtime.phoneRoomCode || !runtime.phonePlayerId) return;
-    try {
-      const view = await fetchPlayerRoomView(runtime.phoneRoomCode, runtime.phonePlayerId);
-      const prevVersion = runtime.phoneRoomView?.version;
-      runtime.phoneRoomView = view;
-      if (view.mySlips && runtime.phoneDraftSlips.length === 0 && view.mySlips.length > 0) {
-        runtime.phoneDraftSlips = [...view.mySlips];
+async function connectAsPhonePlayer(pin, name) {
+  const cleanPin = normalizePin(pin);
+  const cleanName = String(name || "").trim().slice(0, 28);
+  if (!cleanPin) {
+    showToast("Enter the 6-digit Game PIN.", "error");
+    return;
+  }
+  if (!cleanName) {
+    showToast("Enter your name.", "error");
+    return;
+  }
+
+  runtime.phoneJoining = true;
+  runtime.phoneRoomPin = cleanPin;
+  runtime.phonePlayerName = cleanName;
+  render();
+
+  if (runtime.phoneClient) runtime.phoneClient.close();
+
+  const client = new KahootRoomPlayer({
+    onStateUpdate: (roomView) => {
+      runtime.phoneRoomView = roomView;
+      runtime.phoneDisconnected = false;
+      if (roomView.phase === "collect" && Array.isArray(roomView.mySlips) && roomView.mySlips.length === 0 && runtime.phoneDraftSlips.length > 0 && roomView.submissionCounts && !roomView.submissionCounts[runtime.phonePlayerId]) {
+        runtime.phoneDraftSlips = [];
       }
-      if (prevVersion !== view.version) {
-        renderPhoneClient();
-      }
-    } catch {
-      // Retry cleanly
-    }
-  };
-  poll();
-  runtime.phonePollTimer = window.setInterval(poll, 1500);
+      render();
+    },
+    onDisconnect: () => {
+      runtime.phoneDisconnected = true;
+      render();
+    },
+    onError: (msg) => {
+      showToast(msg, "error");
+    },
+  });
+
+  try {
+    const color = PLAYER_COLORS[Math.floor(Math.random() * PLAYER_COLORS.length)];
+    const res = await client.join(cleanPin, {
+      name: cleanName,
+      color,
+      existingPlayerId: runtime.phonePlayerId,
+    });
+    runtime.phoneClient = client;
+    runtime.isPhoneClient = true;
+    runtime.phoneDisconnected = false;
+    runtime.phonePlayerId = res.player.id;
+    runtime.phonePlayerName = res.player.name;
+    runtime.phoneRoomView = res.room;
+    runtime.phoneDraftSlips = Array.isArray(res.room?.mySlips) ? [...res.room.mySlips] : [];
+    sessionStorage.setItem("songpot_phone_pid", res.player.id);
+    sessionStorage.setItem("songpot_phone_name", res.player.name);
+    dom.btnOpenSpotify.classList.add("hidden");
+    showToast(`Joined room ${formatPinDisplay(cleanPin)}!`, "success");
+  } catch (err) {
+    client.close();
+    showToast(err.message || "Could not join room.", "error");
+  } finally {
+    runtime.phoneJoining = false;
+    render();
+  }
+}
+
+function leavePhoneRoom() {
+  if (runtime.phoneClient) {
+    runtime.phoneClient.close();
+    runtime.phoneClient = null;
+  }
+  runtime.isPhoneClient = false;
+  runtime.phoneRoomView = null;
+  runtime.phoneDisconnected = false;
+  runtime.phoneDraftSlips = [];
+  runtime.lobbyView = "host";
+  dom.btnOpenSpotify.classList.remove("hidden");
+
+  const cleanUrl = new URL(window.location.href);
+  cleanUrl.searchParams.delete("pin");
+  cleanUrl.searchParams.delete("join");
+  window.history.replaceState({}, "", cleanUrl.pathname + cleanUrl.search);
+  render();
 }
 
 function renderPhoneClient() {
-  // Step 1: Join with player name
-  if (!runtime.phonePlayerId) {
+  // Step 1: Opened from QR code (?pin=482917) -> quick Name confirmation
+  if (!runtime.phoneRoomView) {
     dom.main.innerHTML = `
       <section class="handoff-stage">
-        <h1>Join room ${esc(runtime.phoneRoomCode)}</h1>
-        <p>Enter your name to secretly drop your songs into the club pot and vote from your phone.</p>
+        <div class="pin-hero-box" style="margin-bottom: 20px;">
+          <div class="pin-label">Joining Game PIN</div>
+          <div class="pin-digits">${esc(formatPinDisplay(runtime.phoneRoomPin))}</div>
+        </div>
+        <h1>What's your name?</h1>
+        <p>Join the room to secretly drop your songs into the pot and vote from your phone.</p>
         <form id="phone-join-form" style="display: flex; flex-direction: column; gap: 12px; max-width: 340px; margin: 0 auto;">
-          <input type="text" id="phone-name-input" class="text-input" placeholder="Your name" maxlength="28" required autocomplete="off" />
-          <button type="submit" class="btn-primary btn-block">Join the club</button>
+          <input type="text" id="phone-name-input" class="text-input" placeholder="Your name" maxlength="28" value="${esc(runtime.phonePlayerName)}" required autocomplete="off" />
+          <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>
+            ${runtime.phoneJoining ? "Joining room..." : "Join game"}
+          </button>
+          <button type="button" class="text-btn" id="btn-cancel-pin-join">Back to home</button>
         </form>
       </section>
     `;
@@ -1954,33 +2234,19 @@ function renderPhoneClient() {
     document.getElementById("phone-join-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = document.getElementById("phone-name-input").value.trim();
-      const color = PLAYER_COLORS[Math.floor(Math.random() * PLAYER_COLORS.length)];
-      try {
-        const res = await joinClubRoomAsPlayer(runtime.phoneRoomCode, { name, color });
-        runtime.phonePlayerId = res.player.id;
-        runtime.phonePlayerName = res.player.name;
-        runtime.phoneRoomView = res.room;
-        sessionStorage.setItem("songpot_phone_pid", res.player.id);
-        sessionStorage.setItem("songpot_phone_name", res.player.name);
-        startPhonePolling();
-        renderPhoneClient();
-      } catch (err) {
-        showToast(err.message || "Could not join room.", "error");
-      }
+      await connectAsPhonePlayer(runtime.phoneRoomPin, name);
     });
+    document.getElementById("btn-cancel-pin-join")?.addEventListener("click", leavePhoneRoom);
     return;
   }
 
   const room = runtime.phoneRoomView;
-  if (!room) {
-    dom.main.innerHTML = `
-      <section class="handoff-stage">
-        <h2>Connecting to room ${esc(runtime.phoneRoomCode)}...</h2>
-        <p class="small-note">Hold tight while we sync with the host screen.</p>
-      </section>
-    `;
-    return;
-  }
+  const reconnectBanner = runtime.phoneDisconnected
+    ? `<div class="notice-banner" style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+        <span>Connection paused (phone slept).</span>
+        <button type="button" class="btn-secondary" id="btn-phone-reconnect" style="min-height: 34px; padding: 0 12px;">Reconnect</button>
+      </div>`
+    : "";
 
   // Phone: Collect slips phase
   if (room.phase === "lobby" || room.phase === "collect") {
@@ -1990,6 +2256,8 @@ function renderPhoneClient() {
 
     dom.main.innerHTML = `
       <section class="surface-panel" style="max-width: 560px; margin: 0 auto;">
+        ${reconnectBanner}
+        <p class="small-note" style="margin-bottom: 4px;">Game PIN ${esc(formatPinDisplay(runtime.phoneRoomPin))}</p>
         <h2>Hi ${esc(runtime.phonePlayerName)}, fill the pot</h2>
         <p class="small-note">
           ${remaining > 0 ? `Drop ${remaining} more ${remaining === 1 ? "song" : "songs"} secretly into the pot.` : "You're all set! Watch the host screen for Round 1."}
@@ -2028,13 +2296,15 @@ function renderPhoneClient() {
       </section>
     `;
 
+    wirePhoneReconnect();
+
     const syncDraft = async () => {
       try {
-        const res = await submitPlayerSlips(runtime.phoneRoomCode, runtime.phonePlayerId, runtime.phoneDraftSlips);
-        runtime.phoneRoomView = res.room;
+        await runtime.phoneClient.submitSlips(runtime.phoneDraftSlips);
+        playSlipDrop();
         renderPhoneClient();
       } catch (err) {
-        showToast(err.message || "Sync failed.", "error");
+        showToast(err.message || "Could not sync slip.", "error");
       }
     };
 
@@ -2085,32 +2355,47 @@ function renderPhoneClient() {
     if (!round.slipDrawn) {
       dom.main.innerHTML = `
         <section class="handoff-stage">
+          ${reconnectBanner}
           <h2>Round ${round.roundNumber} of ${round.totalRounds}</h2>
           <p>The pot is with <strong>${esc(round.drawerName)}</strong>. Waiting for them to pull a slip...</p>
         </section>
       `;
+      wirePhoneReconnect();
       return;
     }
 
     if (round.revealed) {
+      let verdict = `It was ${round.ownerName}.`;
+      if (round.isMySong) {
+        verdict = round.sneakyBonusEarned
+          ? "Sneaky pick! Nobody guessed you (+1 pt)."
+          : "That was your song!";
+      } else if (round.myGuessCorrect) {
+        verdict = `Spot on! +1 point for guessing ${round.ownerName}.`;
+      }
+
       dom.main.innerHTML = `
         <section class="handoff-stage">
+          ${reconnectBanner}
           <p class="small-note">Round ${round.roundNumber} reveal</p>
           <h1>${esc(round.ownerName)}</h1>
-          <p>put <strong>${esc(round.title)}</strong> by ${esc(round.artist)} in the pot. Your score: <strong>${room.scores?.[runtime.phonePlayerId] || 0}</strong>.</p>
+          <p>${esc(verdict)}</p>
+          <p class="small-note"><strong>${esc(round.title)}</strong> by ${esc(round.artist)} · Your score: <strong>${room.scores?.[runtime.phonePlayerId] || 0}</strong></p>
         </section>
       `;
+      wirePhoneReconnect();
       return;
     }
 
     dom.main.innerHTML = `
       <section class="surface-panel" style="max-width: 560px; margin: 0 auto;">
+        ${reconnectBanner}
         <p class="small-note">Round ${round.roundNumber} of ${round.totalRounds}</p>
         <h2>${esc(round.title)}</h2>
         <p class="small-note" style="margin-bottom: 14px;">${esc(round.artist)}</p>
         ${
           round.isMySong
-            ? `<div class="notice-banner is-success">This is your song. Pick anyone as a bluff so nobody notices!</div>`
+            ? `<div class="notice-banner is-success">This is your song. Tap anyone as a bluff so nobody notices!</div>`
             : `<p>Who put this song in the pot?</p>`
         }
         <div class="suspect-grid">
@@ -2128,11 +2413,14 @@ function renderPhoneClient() {
       </section>
     `;
 
+    wirePhoneReconnect();
+
     dom.main.querySelectorAll("[data-phone-vote]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         try {
-          const res = await submitPlayerVote(runtime.phoneRoomCode, runtime.phonePlayerId, btn.dataset.phoneVote);
-          runtime.phoneRoomView = res.room;
+          await runtime.phoneClient.submitVote(btn.dataset.phoneVote);
+          room.myVote = btn.dataset.phoneVote;
+          playVoteLock();
           renderPhoneClient();
         } catch (err) {
           showToast(err.message || "Could not send vote.", "error");
@@ -2142,13 +2430,20 @@ function renderPhoneClient() {
     return;
   }
 
-  // Phone: Pot ready / Finished waiting view
   dom.main.innerHTML = `
     <section class="handoff-stage">
+      ${reconnectBanner}
       <h2>${room.phase === "finished" ? "Game complete!" : "Pot shuffled & ready"}</h2>
       <p>${room.phase === "finished" ? `Check the host screen for the final podium! Your final score: ${room.scores?.[runtime.phonePlayerId] || 0}.` : "Watch the host screen as the first slip gets pulled."}</p>
     </section>
   `;
+  wirePhoneReconnect();
+}
+
+function wirePhoneReconnect() {
+  document.getElementById("btn-phone-reconnect")?.addEventListener("click", async () => {
+    await connectAsPhonePlayer(runtime.phoneRoomPin, runtime.phonePlayerName);
+  });
 }
 
 init();

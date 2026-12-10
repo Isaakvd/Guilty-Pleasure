@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SongPot | Completing Spotify Sign-In</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #0d110f;
+      color: #f5f1e6;
+      font-family: system-ui, -apple-system, sans-serif;
+      text-align: center;
+      padding: 24px;
+    }
+    .card {
+      max-width: 380px;
+      padding: 28px;
+      border-radius: 16px;
+      background: #151b18;
+      border: 1px solid rgba(245, 241, 230, 0.14);
+    }
+    h1 { margin: 0 0 8px; font-size: 1.35rem; }
+    p { margin: 0; color: #a8b2ab; font-size: 0.95rem; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Connecting Spotify...</h1>
+    <p id="status">Returning you to SongPot.</p>
+  </div>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var code = params.get("code") || "";
+      var state = params.get("state") || "";
+      var error = params.get("error") || "";
+
+      if (window.opener && !window.opener.closed) {
+        try {
+          window.opener.postMessage(
+            {
+              type: "songpot-spotify-callback",
+              code: code,
+              state: state,
+              error: error,
+              redirectUri: window.location.origin + window.location.pathname
+            },
+            window.location.origin
+          );
+          document.getElementById("status").textContent = "Spotify connected! You can close this window.";
+          window.setTimeout(function () { window.close(); }, 250);
+          return;
+        } catch (e) {
+          // Fall through to redirect
+        }
+      }
+
+      var target = new URL("../index.html", window.location.href);
+      if (code) target.searchParams.set("code", code);
+      if (state) target.searchParams.set("state", state);
+      if (error) target.searchParams.set("error", error);
+      target.searchParams.set("cb_uri", window.location.origin + window.location.pathname);
+      window.location.replace(target.href);
+    })();
+  </script>
+</body>
+</html>

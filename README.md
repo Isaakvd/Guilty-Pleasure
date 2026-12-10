@@ -21,5 +21,6 @@ Open `http://127.0.0.1:8080` in your browser.
 
 1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and click **Create app** (select **Web API**).
 2. Add this exact Redirect URI:
-   `http://127.0.0.1:8080/callback`
+   - Locally: `http://127.0.0.1:8080/callback.html`
+   - On GitHub Pages: `https://<your-username>.github.io/<repo-name>/callback.html`
 3. Click **Connect Spotify** in SongPot and paste your **Client ID**.

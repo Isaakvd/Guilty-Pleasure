@@ -115,11 +115,11 @@ class SongPotHandler(SimpleHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        # Spotify OAuth callback: serve index.html directly while preserving query params
+        # Spotify OAuth callback: serve static callback.html cleanly while keeping query params
         if path in ("/callback", "/callback/"):
-            target = "/index.html"
+            target = "/callback.html"
             if parsed.query:
-                target = f"/?{parsed.query}"
+                target = f"/callback.html?{parsed.query}"
             self.send_response(302)
             self.send_header("Location", target)
             self.end_headers()
@@ -133,7 +133,7 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                 "lanIp": lan_ip,
                 "lanUrl": f"http://{lan_ip}:{PORT}",
                 "loopbackUrl": f"http://127.0.0.1:{PORT}",
-                "spotifyCallbackUri": f"http://127.0.0.1:{PORT}/callback",
+                "spotifyCallbackUri": f"http://127.0.0.1:{PORT}/callback.html",
             })
             return
 
@@ -224,7 +224,8 @@ class SongPotHandler(SimpleHTTPRequestHandler):
         if path == "/api/rooms":
             with ROOMS_LOCK:
                 cleanup_old_rooms()
-                code = generate_room_code()
+                requested = str(body.get("code", "")).strip().upper()
+                code = requested if (requested and len(requested) <= 8 and requested not in ROOMS) else generate_room_code()
                 now = time.time()
                 room = {
                     "code": code,

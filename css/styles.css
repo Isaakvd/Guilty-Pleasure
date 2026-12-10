@@ -1027,6 +1027,46 @@ p:last-child {
   display: block;
 }
 
+/* Kahoot-style Game PIN Display & Entry */
+.role-switcher-wrap {
+  max-width: 420px;
+  margin: 0 auto 24px;
+}
+
+.pin-hero-box {
+  width: 100%;
+  padding: 18px 20px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg);
+  border: 1px solid rgba(30, 215, 96, 0.35);
+  text-align: center;
+}
+
+.pin-label {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.pin-digits {
+  font-family: var(--font-display);
+  font-size: clamp(2.1rem, 4.5vw, 3rem);
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  line-height: 1.05;
+  color: var(--accent);
+}
+
+.pin-input {
+  text-align: center;
+  font-family: var(--font-display);
+  font-size: var(--text-heading);
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  min-height: 54px;
+}
+
 /* ==========================================================================
    Voting Panel (Table Mode + Secret Mode + Multi-Phone Room)
    ========================================================================== */

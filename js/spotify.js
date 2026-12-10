@@ -1,13 +1,14 @@
 /**
  * Spotify integration module for SongPot.
  * Supports:
- * 1) Full Spotify OAuth 2.0 PKCE (loopback 127.0.0.1 compliant, no backend secret needed)
+ * 1) Full Spotify OAuth 2.0 PKCE via popup callback window (with same-tab fallback)
+ *    - Works on local http://127.0.0.1:<port>/callback.html AND static hosts like GitHub Pages!
  *    - Live Spotify catalog search
  *    - Spotify Connect remote playback (play/pause on club speakers, laptop, phone)
  *    - One-click Shuffled Spotify Playlist creation (POST /v1/me/playlists + /items with /tracks fallback)
- * 2) Zero-Setup Instant Mode (no Spotify Developer Client ID needed)
- *    - Parse pasted Spotify track URLs / URIs + oEmbed metadata
- *    - Free catalog search proxy via server.py (/api/search) for album art & 30s previews
+ * 2) Zero-Setup Instant Mode (no Spotify Developer Client ID & no backend required)
+ *    - Parse pasted Spotify track URLs / URIs + Spotify oEmbed metadata
+ *    - Live song search via direct iTunes Search API (with /api/search local fallback) for album art & 30s previews
  *    - Direct Spotify app links + Hitster-style QR targets + Spotify Embed player URLs
  */
 
@@ -15,6 +16,7 @@ const STORAGE_CLIENT_ID = "songpot_spotify_client_id";
 const STORAGE_TOKEN = "songpot_spotify_token";
 const STORAGE_PKCE_VERIFIER = "songpot_pkce_verifier";
 const STORAGE_PKCE_STATE = "songpot_pkce_state";
+const STORAGE_PKCE_REDIRECT = "songpot_pkce_redirect";
 
 const SPOTIFY_SCOPES = [
   "user-read-private",
@@ -38,12 +40,8 @@ export function saveClientId(clientId) {
   return clean;
 }
 
-export function getRedirectUri() {
-  const { protocol, hostname, port } = window.location;
-  // Spotify requires 127.0.0.1 instead of localhost for loopback URIs
-  const safeHost = hostname === "localhost" ? "127.0.0.1" : hostname;
-  const portPart = port ? `:${port}` : "";
-  return `${protocol}//${safeHost}${portPart}/callback`;
+export function isFileProtocol() {
+  return window.location.protocol === "file:";
 }
 
 export function isUsingLocalhostInsteadOfLoopback() {
@@ -54,6 +52,25 @@ export function getLoopbackUrl() {
   const { protocol, port, pathname, search } = window.location;
   const portPart = port ? `:${port}` : "";
   return `${protocol}//127.0.0.1${portPart}${pathname}${search}`;
+}
+
+/**
+ * Returns the exact static callback.html URL relative to the current app directory.
+ * Examples:
+ *  - http://127.0.0.1:8080/ -> http://127.0.0.1:8080/callback.html
+ *  - https://isaakvd.github.io/Guilty-Pleasure/ -> https://isaakvd.github.io/Guilty-Pleasure/callback.html
+ */
+export function getRedirectUri() {
+  if (isFileProtocol()) {
+    return "http://127.0.0.1:8080/callback.html";
+  }
+  const base = new URL("./callback.html", window.location.href);
+  if (base.hostname === "localhost") {
+    base.hostname = "127.0.0.1";
+  }
+  base.search = "";
+  base.hash = "";
+  return base.href;
 }
 
 export function getStoredToken() {
@@ -70,8 +87,9 @@ export function getStoredToken() {
 
 export function clearSpotifySession() {
   localStorage.removeItem(STORAGE_TOKEN);
-  sessionStorage.removeItem(STORAGE_PKCE_VERIFIER);
-  sessionStorage.removeItem(STORAGE_PKCE_STATE);
+  localStorage.removeItem(STORAGE_PKCE_VERIFIER);
+  localStorage.removeItem(STORAGE_PKCE_STATE);
+  localStorage.removeItem(STORAGE_PKCE_REDIRECT);
 }
 
 function saveToken(tokenData) {
@@ -109,71 +127,28 @@ async function sha256Base64Url(plain) {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export async function beginSpotifyLogin(clientId) {
-  const cleanId = saveClientId(clientId);
-  if (!cleanId) {
-    throw new Error("Enter your Spotify Client ID first.");
-  }
-  if (!window.crypto || !window.crypto.subtle) {
-    throw new Error("Web Crypto is required. Open SongPot at http://127.0.0.1:8080.");
-  }
-
-  const verifier = generateRandomString(64);
-  const challenge = await sha256Base64Url(verifier);
-  const state = generateRandomString(24);
-  const redirectUri = getRedirectUri();
-
-  sessionStorage.setItem(STORAGE_PKCE_VERIFIER, verifier);
-  sessionStorage.setItem(STORAGE_PKCE_STATE, state);
-
-  const params = new URLSearchParams({
-    client_id: cleanId,
-    response_type: "code",
-    redirect_uri: redirectUri,
-    code_challenge_method: "S256",
-    code_challenge: challenge,
-    state,
-    scope: SPOTIFY_SCOPES,
-  });
-
-  window.location.assign(`https://accounts.spotify.com/authorize?${params.toString()}`);
-}
-
-export async function handleSpotifyCallbackIfPresent() {
-  const params = new URLSearchParams(window.location.search);
-  const code = params.get("code");
-  const error = params.get("error");
-  const state = params.get("state");
-
-  if (!code && !error) return { handled: false };
-
-  // Strip OAuth params from the URL cleanly
-  const cleanUrl = new URL(window.location.href);
-  cleanUrl.searchParams.delete("code");
-  cleanUrl.searchParams.delete("state");
-  cleanUrl.searchParams.delete("error");
-  window.history.replaceState({}, "", cleanUrl.pathname + cleanUrl.search);
-
+async function exchangeAuthCode({ code, state, error, redirectUri }) {
   if (error) {
-    return { handled: true, ok: false, error: `Spotify login cancelled (${error}).` };
+    return { ok: false, error: `Spotify login cancelled (${error}).` };
   }
 
-  const expectedState = sessionStorage.getItem(STORAGE_PKCE_STATE);
-  const verifier = sessionStorage.getItem(STORAGE_PKCE_VERIFIER);
+  const expectedState = localStorage.getItem(STORAGE_PKCE_STATE);
+  const verifier = localStorage.getItem(STORAGE_PKCE_VERIFIER);
+  const savedRedirect = localStorage.getItem(STORAGE_PKCE_REDIRECT);
   const clientId = getSavedClientId();
 
   if (!verifier || !clientId) {
-    return { handled: true, ok: false, error: "Spotify login session expired. Please try connecting again." };
+    return { ok: false, error: "Spotify login session expired. Please try connecting again." };
   }
   if (expectedState && state && expectedState !== state) {
-    return { handled: true, ok: false, error: "OAuth state mismatch. Please try connecting again." };
+    return { ok: false, error: "OAuth state mismatch. Please try connecting again." };
   }
 
   const body = new URLSearchParams({
     client_id: clientId,
     grant_type: "authorization_code",
     code,
-    redirect_uri: getRedirectUri(),
+    redirect_uri: redirectUri || savedRedirect || getRedirectUri(),
     code_verifier: verifier,
   });
 
@@ -186,16 +161,144 @@ export async function handleSpotifyCallbackIfPresent() {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.access_token) {
     return {
-      handled: true,
       ok: false,
       error: data.error_description || data.error || "Could not complete Spotify token exchange.",
     };
   }
 
-  sessionStorage.removeItem(STORAGE_PKCE_VERIFIER);
-  sessionStorage.removeItem(STORAGE_PKCE_STATE);
+  localStorage.removeItem(STORAGE_PKCE_VERIFIER);
+  localStorage.removeItem(STORAGE_PKCE_STATE);
+  localStorage.removeItem(STORAGE_PKCE_REDIRECT);
   saveToken(data);
-  return { handled: true, ok: true };
+  return { ok: true };
+}
+
+/**
+ * Starts Spotify OAuth 2.0 PKCE login in a clean popup window (so your game/room stays alive),
+ * automatically falling back to a full-page redirect if popups are blocked.
+ * Resolves with `{ ok: true }` on popup completion or `{ redirected: true }` on same-tab redirect.
+ */
+export async function beginSpotifyLogin(clientId) {
+  const cleanId = saveClientId(clientId);
+  if (!cleanId) {
+    throw new Error("Enter your Spotify Client ID first.");
+  }
+  if (isFileProtocol()) {
+    throw new Error("Spotify sign-in cannot run from file://. Run python server.py and open http://127.0.0.1:8080 or use your hosted HTTPS URL.");
+  }
+  if (isUsingLocalhostInsteadOfLoopback()) {
+    throw new Error("Spotify blocks 'localhost'. Switch to http://127.0.0.1 first.");
+  }
+  if (!window.crypto || !window.crypto.subtle) {
+    throw new Error("Web Crypto is required. Open SongPot via HTTPS or http://127.0.0.1:8080.");
+  }
+
+  const verifier = generateRandomString(64);
+  const challenge = await sha256Base64Url(verifier);
+  const state = generateRandomString(24);
+  const redirectUri = getRedirectUri();
+
+  localStorage.setItem(STORAGE_PKCE_VERIFIER, verifier);
+  localStorage.setItem(STORAGE_PKCE_STATE, state);
+  localStorage.setItem(STORAGE_PKCE_REDIRECT, redirectUri);
+
+  const params = new URLSearchParams({
+    client_id: cleanId,
+    response_type: "code",
+    redirect_uri: redirectUri,
+    code_challenge_method: "S256",
+    code_challenge: challenge,
+    state,
+    scope: SPOTIFY_SCOPES,
+  });
+
+  const authUrl = `https://accounts.spotify.com/authorize?${params.toString()}`;
+
+  // Try clean centered popup callback window first
+  const width = 520;
+  const height = 720;
+  const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+  const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+  const popup = window.open(
+    authUrl,
+    "songpot_spotify_auth",
+    `popup=yes,width=${width},height=${height},left=${left},top=${top}`
+  );
+
+  if (!popup) {
+    // Popup blocked: fall back to same-tab redirect
+    window.location.assign(authUrl);
+    return { redirected: true };
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      window.removeEventListener("message", onMessage);
+      window.clearInterval(pollClosed);
+    };
+
+    const onMessage = async (event) => {
+      if (event.origin !== window.location.origin) return;
+      const msg = event.data;
+      if (!msg || msg.type !== "songpot-spotify-callback") return;
+
+      settled = true;
+      cleanup();
+      try {
+        popup.close();
+      } catch {
+        // Ignore
+      }
+
+      try {
+        const res = await exchangeAuthCode({
+          code: msg.code,
+          state: msg.state,
+          error: msg.error,
+          redirectUri: msg.redirectUri || redirectUri,
+        });
+        if (res.ok) {
+          resolve({ ok: true });
+        } else {
+          reject(new Error(res.error || "Spotify sign-in failed."));
+        }
+      } catch (err) {
+        reject(err);
+      }
+    };
+
+    const pollClosed = window.setInterval(() => {
+      if (!settled && popup.closed) {
+        settled = true;
+        cleanup();
+        reject(new Error("Spotify sign-in window was closed before finishing."));
+      }
+    }, 500);
+
+    window.addEventListener("message", onMessage);
+  });
+}
+
+export async function handleSpotifyCallbackIfPresent() {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get("code");
+  const error = params.get("error");
+  const state = params.get("state");
+  const cbUri = params.get("cb_uri");
+
+  if (!code && !error) return { handled: false };
+
+  const cleanUrl = new URL(window.location.href);
+  cleanUrl.searchParams.delete("code");
+  cleanUrl.searchParams.delete("state");
+  cleanUrl.searchParams.delete("error");
+  cleanUrl.searchParams.delete("cb_uri");
+  window.history.replaceState({}, "", cleanUrl.pathname + cleanUrl.search);
+
+  const res = await exchangeAuthCode({ code, state, error, redirectUri: cbUri || "" });
+  return { handled: true, ...res };
 }
 
 export async function getValidAccessToken() {
@@ -203,7 +306,6 @@ export async function getValidAccessToken() {
   if (!token) return null;
   if (Date.now() < token.expiresAt) return token.accessToken;
 
-  // Attempt refresh
   const clientId = getSavedClientId();
   if (!token.refreshToken || !clientId) {
     clearSpotifySession();
@@ -309,7 +411,6 @@ export async function pauseOnSpotifyDevice(deviceId = "") {
 }
 
 export async function createSpotifyPlaylistFromSlips(slips, { name, description, isPublic = false }) {
-  // Resolve any slips that don't yet have a Spotify URI by searching Spotify
   const uris = [];
   const unresolved = [];
 
@@ -338,7 +439,6 @@ export async function createSpotifyPlaylistFromSlips(slips, { name, description,
     throw new Error("No Spotify tracks could be matched from the current pot.");
   }
 
-  // Create playlist via current Spotify endpoint: POST /v1/me/playlists
   const playlist = await spotifyFetch("/me/playlists", {
     method: "POST",
     body: JSON.stringify({
@@ -348,7 +448,6 @@ export async function createSpotifyPlaylistFromSlips(slips, { name, description,
     }),
   });
 
-  // Add tracks in batches of 100 using /items (2026 standard) with fallback to /tracks
   for (let i = 0; i < uris.length; i += 100) {
     const batch = uris.slice(i, i + 100);
     try {
@@ -377,11 +476,6 @@ export async function createSpotifyPlaylistFromSlips(slips, { name, description,
   };
 }
 
-/**
- * Parse a Spotify track URL or URI into a track ID, e.g.:
- * - https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=...
- * - spotify:track:4cOdK2wGLETKBW3PvgPWqT
- */
 export function parseSpotifyTrackLink(raw) {
   const str = String(raw || "").trim();
   const uriMatch = str.match(/spotify:track:([A-Za-z0-9]{22})/);
@@ -413,12 +507,31 @@ export function buildSpotifyEmbedUrl(slip) {
 
 export async function lookupSpotifyOembed(trackId) {
   const url = `https://open.spotify.com/track/${trackId}`;
-  const resp = await fetch(`/api/oembed?url=${encodeURIComponent(url)}`);
-  if (!resp.ok) throw new Error("Could not fetch Spotify track details");
-  const data = await resp.json();
-  if (!data.ok) throw new Error(data.error || "Lookup failed");
+  let data = null;
 
-  // Spotify oEmbed title is usually "Song Title" or "Song Title - song and lyrics by Artist"
+  // Try direct Spotify oEmbed (works on GitHub Pages / static hosts)
+  try {
+    const direct = await fetch(`https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`);
+    if (direct.ok) {
+      const json = await direct.json();
+      data = {
+        ok: true,
+        title: json.title || "",
+        author: json.author_name || "",
+        thumbnail: json.thumbnail_url || "",
+      };
+    }
+  } catch {
+    // Fall through to local proxy
+  }
+
+  if (!data) {
+    const resp = await fetch(`./api/oembed?url=${encodeURIComponent(url)}`);
+    if (!resp.ok) throw new Error("Could not fetch Spotify track details");
+    data = await resp.json();
+    if (!data.ok) throw new Error(data.error || "Lookup failed");
+  }
+
   let title = data.title || "Spotify Track";
   let artist = data.author || "";
   if (!artist && title.includes(" - ")) {
@@ -439,20 +552,56 @@ export async function lookupSpotifyOembed(trackId) {
   };
 }
 
+function mapItunesResults(items) {
+  return (items || [])
+    .filter((item) => item.trackName && item.artistName)
+    .map((item) => ({
+      title: item.trackName,
+      artist: item.artistName,
+      album: item.collectionName || "",
+      artwork: (item.artworkUrl100 || "").replace("100x100bb", "300x300bb"),
+      previewUrl: item.previewUrl || "",
+      durationMs: item.trackTimeMillis || 0,
+      source: "catalog",
+    }));
+}
+
 export async function searchFallbackCatalog(query) {
   const q = String(query || "").trim();
   if (!q) return [];
-  const resp = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
-  if (!resp.ok) return [];
-  const data = await resp.json();
-  return data.tracks || [];
+
+  // 1) Try direct iTunes Search API (works on GitHub Pages & static servers!)
+  try {
+    const params = new URLSearchParams({
+      term: q,
+      media: "music",
+      entity: "song",
+      limit: "7",
+    });
+    const direct = await fetch(`https://itunes.apple.com/search?${params.toString()}`);
+    if (direct.ok) {
+      const json = await direct.json();
+      return mapItunesResults(json.results);
+    }
+  } catch {
+    // Fall back to local server.py proxy
+  }
+
+  // 2) Fallback to local server.py proxy if running
+  try {
+    const resp = await fetch(`./api/search?q=${encodeURIComponent(q)}`);
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    return data.tracks || [];
+  } catch {
+    return [];
+  }
 }
 
 export async function searchTracksUnified(query, isSpotifyConnected) {
   const trimmed = String(query || "").trim();
   if (!trimmed) return [];
 
-  // Check if user pasted a Spotify track URL or URI
   const spotifyId = parseSpotifyTrackLink(trimmed);
   if (spotifyId) {
     try {
