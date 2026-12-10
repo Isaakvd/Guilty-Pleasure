@@ -34,6 +34,7 @@ import {
   clearSpotifySession,
   createEmptySpotifyPlaylist,
   createSpotifyPlaylistFromSlips,
+  getCustomClientIdOverride,
   getLoopbackUrl,
   getRedirectUri,
   getSavedClientId,
@@ -648,7 +649,7 @@ function wirePlaylistSelector(root, selectId = "target-playlist-select") {
 }
 
 function renderSpotifyModalBody() {
-  const savedId = getSavedClientId();
+  const customOverride = getCustomClientIdOverride();
   const redirectUri = getRedirectUri();
   const onLocalhost = isUsingLocalhostInsteadOfLoopback();
   const onFile = isFileProtocol();
@@ -770,30 +771,34 @@ function renderSpotifyModalBody() {
           </div>`
         : ""
     }
-    <p>Connect your Spotify account for automatic song playback on your club speaker, live Spotify search, and instant adding to any Spotify playlist.</p>
-    <p class="small-note">No Spotify app yet? Guilty Tracker still plays instant audio previews and Hitster-style QR codes right away.</p>
+    <p>Sign in with your Spotify account to auto-play tracks on your club speaker, search Spotify directly, and add songs straight to your playlists.</p>
 
-    <div class="section-block">
-      <h3>Quick one-time setup</h3>
-      <ol class="small-note" style="padding-left: 20px; margin: 8px 0 14px; display: flex; flex-direction: column; gap: 6px;">
-        <li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Developer Dashboard</a> and click <strong>Create app</strong> (select Web API).</li>
-        <li>Paste this exact Redirect URI into your Spotify app settings and click <strong>Save</strong>:</li>
-      </ol>
-      <div class="code-copy-box">
-        <span id="redirect-uri-text">${esc(redirectUri)}</span>
-        <button type="button" class="btn-secondary" id="btn-copy-redirect" style="min-height: 34px; padding: 0 12px;">Copy</button>
-      </div>
-
-      <form id="spotify-login-form" style="margin-top: 16px; display: flex; flex-direction: column; gap: 12px;">
-        <div class="field">
-          <label for="spotify-client-id">Spotify Client ID</label>
-          <input type="text" id="spotify-client-id" class="text-input" placeholder="Paste your 32-character Client ID" value="${esc(savedId)}" autocomplete="off" required />
-        </div>
-        <button type="submit" class="btn-primary btn-block" ${runtime.spotifyAuthBusy || onFile ? "disabled" : ""}>
-          ${runtime.spotifyAuthBusy ? "Waiting for Spotify window..." : "Sign in with Spotify"}
-        </button>
-      </form>
+    <div style="margin-top: 18px;">
+      <button type="button" class="btn-primary btn-block" id="btn-oneclick-spotify" ${runtime.spotifyAuthBusy || onFile || onLocalhost ? "disabled" : ""}>
+        ${runtime.spotifyAuthBusy ? "Waiting for Spotify window..." : "Sign in with Spotify"}
+      </button>
     </div>
+
+    <p class="small-note" style="margin-top: 12px;">Players joining by Game PIN do not need to sign in to Spotify.</p>
+
+    <details style="margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);">
+      <summary class="small-note" style="cursor: pointer; font-weight: 600; color: var(--text);">App settings (Redirect URI &amp; custom Client ID)</summary>
+      <div style="margin-top: 12px; display: flex; flex-direction: column; gap: 12px;">
+        <p class="small-note">Make sure this Redirect URI is saved in your Spotify Developer app:</p>
+        <div class="code-copy-box">
+          <span id="redirect-uri-text">${esc(redirectUri)}</span>
+          <button type="button" class="btn-secondary" id="btn-copy-redirect" style="min-height: 34px; padding: 0 12px;">Copy</button>
+        </div>
+
+        <form id="spotify-login-form" style="display: flex; flex-direction: column; gap: 10px;">
+          <div class="field">
+            <label for="spotify-client-id">Custom Spotify Client ID (optional override)</label>
+            <input type="text" id="spotify-client-id" class="text-input" placeholder="Using built-in club Client ID" value="${esc(customOverride)}" autocomplete="off" />
+          </div>
+          <button type="submit" class="btn-secondary" ${runtime.spotifyAuthBusy || onFile || onLocalhost ? "disabled" : ""}>Save &amp; sign in with custom ID</button>
+        </form>
+      </div>
+    </details>
   `;
 
   dom.spotifyModalBody.querySelector("#btn-copy-redirect")?.addEventListener("click", async () => {
@@ -805,13 +810,11 @@ function renderSpotifyModalBody() {
     }
   });
 
-  dom.spotifyModalBody.querySelector("#spotify-login-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const id = dom.spotifyModalBody.querySelector("#spotify-client-id").value.trim();
+  const runSpotifyAuth = async (overrideId = "") => {
     runtime.spotifyAuthBusy = true;
     renderSpotifyModalBody();
     try {
-      const res = await beginSpotifyLogin(id);
+      const res = await beginSpotifyLogin(overrideId);
       if (res?.ok) {
         await refreshSpotifyConnection();
         showToast("Connected to Spotify!", "success");
@@ -823,6 +826,16 @@ function renderSpotifyModalBody() {
       runtime.spotifyAuthBusy = false;
       renderSpotifyModalBody();
     }
+  };
+
+  dom.spotifyModalBody.querySelector("#btn-oneclick-spotify")?.addEventListener("click", () => {
+    runSpotifyAuth("");
+  });
+
+  dom.spotifyModalBody.querySelector("#spotify-login-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const id = dom.spotifyModalBody.querySelector("#spotify-client-id").value.trim();
+    runSpotifyAuth(id);
   });
 }
 

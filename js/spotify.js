@@ -12,6 +12,8 @@
  *    - Direct Spotify app links + Hitster-style QR targets + Spotify Embed player URLs
  */
 
+export const DEFAULT_SPOTIFY_CLIENT_ID = "f06a94ee78534e6ebd63214dc1a96097";
+
 const STORAGE_CLIENT_ID = "songpot_spotify_client_id";
 const STORAGE_TOKEN = "songpot_spotify_token";
 const STORAGE_PKCE_VERIFIER = "songpot_pkce_verifier";
@@ -29,17 +31,22 @@ const SPOTIFY_SCOPES = [
 ].join(" ");
 
 export function getSavedClientId() {
+  const custom = (localStorage.getItem(STORAGE_CLIENT_ID) || "").trim();
+  return custom || DEFAULT_SPOTIFY_CLIENT_ID;
+}
+
+export function getCustomClientIdOverride() {
   return (localStorage.getItem(STORAGE_CLIENT_ID) || "").trim();
 }
 
 export function saveClientId(clientId) {
   const clean = String(clientId || "").trim();
-  if (clean) {
+  if (clean && clean !== DEFAULT_SPOTIFY_CLIENT_ID) {
     localStorage.setItem(STORAGE_CLIENT_ID, clean);
   } else {
     localStorage.removeItem(STORAGE_CLIENT_ID);
   }
-  return clean;
+  return clean || DEFAULT_SPOTIFY_CLIENT_ID;
 }
 
 export function isFileProtocol() {
@@ -180,10 +187,10 @@ async function exchangeAuthCode({ code, state, error, redirectUri }) {
  * automatically falling back to a full-page redirect if popups are blocked.
  * Resolves with `{ ok: true }` on popup completion or `{ redirected: true }` on same-tab redirect.
  */
-export async function beginSpotifyLogin(clientId) {
-  const cleanId = saveClientId(clientId);
+export async function beginSpotifyLogin(clientId = "") {
+  const cleanId = clientId ? saveClientId(clientId) : getSavedClientId();
   if (!cleanId) {
-    throw new Error("Enter your Spotify Client ID first.");
+    throw new Error("Spotify Client ID is missing.");
   }
   if (isFileProtocol()) {
     throw new Error("Spotify sign-in cannot run from file://. Run python server.py and open http://127.0.0.1:8080 or use your hosted HTTPS URL.");
