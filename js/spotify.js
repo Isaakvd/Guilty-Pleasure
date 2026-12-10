@@ -22,6 +22,8 @@ const SPOTIFY_SCOPES = [
   "user-read-private",
   "user-read-playback-state",
   "user-modify-playback-state",
+  "playlist-read-private",
+  "playlist-read-collaborative",
   "playlist-modify-private",
   "playlist-modify-public",
 ].join(" ");
@@ -410,23 +412,99 @@ export async function pauseOnSpotifyDevice(deviceId = "") {
   await spotifyFetch(`/me/player/pause${query}`, { method: "PUT" });
 }
 
-export async function createSpotifyPlaylistFromSlips(slips, { name, description, isPublic = false }) {
+export async function getUserSpotifyPlaylists() {
+  const data = await spotifyFetch("/me/playlists?limit=30");
+  return (data?.items || []).map((pl) => ({
+    id: pl.id,
+    name: pl.name,
+    url: pl.external_urls?.spotify || `https://open.spotify.com/playlist/${pl.id}`,
+    trackCount: pl.tracks?.total ?? pl.items?.total ?? 0,
+    ownerId: pl.owner?.id || "",
+  }));
+}
+
+export async function resolveSlipSpotifyTrack(slip) {
+  if (slip.spotifyUri) {
+    return {
+      spotifyUri: slip.spotifyUri,
+      spotifyId: slip.spotifyId || slip.spotifyUri.split(":")[2] || "",
+      spotifyUrl: slip.spotifyUrl || (slip.spotifyId ? `https://open.spotify.com/track/${slip.spotifyId}` : ""),
+      artwork: slip.artwork || "",
+      previewUrl: slip.previewUrl || "",
+    };
+  }
+  if (slip.spotifyId) {
+    return {
+      spotifyUri: `spotify:track:${slip.spotifyId}`,
+      spotifyId: slip.spotifyId,
+      spotifyUrl: slip.spotifyUrl || `https://open.spotify.com/track/${slip.spotifyId}`,
+      artwork: slip.artwork || "",
+      previewUrl: slip.previewUrl || "",
+    };
+  }
+  const results = await searchSpotifyTracks(`${slip.title} ${slip.artist}`);
+  if (results.length > 0 && results[0].spotifyUri) {
+    return results[0];
+  }
+  return null;
+}
+
+async function addUrisToPlaylist(playlistId, uris) {
+  for (let i = 0; i < uris.length; i += 100) {
+    const batch = uris.slice(i, i + 100);
+    try {
+      await spotifyFetch(`/playlists/${playlistId}/items`, {
+        method: "POST",
+        body: JSON.stringify({ uris: batch }),
+      });
+    } catch (err) {
+      if (err.status === 404 || err.status === 405) {
+        await spotifyFetch(`/playlists/${playlistId}/tracks`, {
+          method: "POST",
+          body: JSON.stringify({ uris: batch }),
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+export async function createEmptySpotifyPlaylist({ name, description, isPublic = false }) {
+  const playlist = await spotifyFetch("/me/playlists", {
+    method: "POST",
+    body: JSON.stringify({
+      name: name || "Guilty Tracker Night",
+      description: description || "Tracks played during Guilty Tracker.",
+      public: Boolean(isPublic),
+    }),
+  });
+  return {
+    id: playlist.id,
+    name: playlist.name,
+    url: playlist.external_urls?.spotify || `https://open.spotify.com/playlist/${playlist.id}`,
+    trackCount: 0,
+  };
+}
+
+export async function addSlipToSpotifyPlaylist(playlistId, slip) {
+  const resolved = await resolveSlipSpotifyTrack(slip);
+  if (!resolved?.spotifyUri) {
+    throw new Error(`Could not find "${slip.title}" on Spotify.`);
+  }
+  await addUrisToPlaylist(playlistId, [resolved.spotifyUri]);
+  return resolved;
+}
+
+export async function createSpotifyPlaylistFromSlips(slips, { name, description, isPublic = false, existingPlaylistId = "" }) {
   const uris = [];
   const unresolved = [];
 
   for (const slip of slips) {
-    if (slip.spotifyUri) {
-      uris.push(slip.spotifyUri);
-      continue;
-    }
-    if (slip.spotifyId) {
-      uris.push(`spotify:track:${slip.spotifyId}`);
-      continue;
-    }
     try {
-      const results = await searchSpotifyTracks(`${slip.title} ${slip.artist}`);
-      if (results.length > 0 && results[0].spotifyUri) {
-        uris.push(results[0].spotifyUri);
+      const resolved = await resolveSlipSpotifyTrack(slip);
+      if (resolved?.spotifyUri) {
+        uris.push(resolved.spotifyUri);
       } else {
         unresolved.push(`${slip.title} by ${slip.artist}`);
       }
@@ -439,38 +517,27 @@ export async function createSpotifyPlaylistFromSlips(slips, { name, description,
     throw new Error("No Spotify tracks could be matched from the current pot.");
   }
 
-  const playlist = await spotifyFetch("/me/playlists", {
-    method: "POST",
-    body: JSON.stringify({
-      name: name || "SongPot Club Night",
-      description: description || "Shuffled tracks from tonight's SongPot club game.",
-      public: Boolean(isPublic),
-    }),
-  });
-
-  for (let i = 0; i < uris.length; i += 100) {
-    const batch = uris.slice(i, i + 100);
-    try {
-      await spotifyFetch(`/playlists/${playlist.id}/items`, {
-        method: "POST",
-        body: JSON.stringify({ uris: batch }),
-      });
-    } catch (err) {
-      if (err.status === 404 || err.status === 405) {
-        await spotifyFetch(`/playlists/${playlist.id}/tracks`, {
-          method: "POST",
-          body: JSON.stringify({ uris: batch }),
-        });
-      } else {
-        throw err;
-      }
-    }
+  let playlist;
+  if (existingPlaylistId) {
+    playlist = {
+      id: existingPlaylistId,
+      name: name || "Selected Playlist",
+      url: `https://open.spotify.com/playlist/${existingPlaylistId}`,
+    };
+  } else {
+    playlist = await createEmptySpotifyPlaylist({
+      name: name || "Guilty Tracker Night",
+      description: description || "Shuffled tracks from tonight's Guilty Tracker game.",
+      isPublic,
+    });
   }
+
+  await addUrisToPlaylist(playlist.id, uris);
 
   return {
     id: playlist.id,
     name: playlist.name,
-    url: playlist.external_urls?.spotify || `https://open.spotify.com/playlist/${playlist.id}`,
+    url: playlist.url,
     addedCount: uris.length,
     unresolved,
   };

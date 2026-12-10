@@ -9,15 +9,14 @@ import {
   clearSavedGameState,
   computeClubAwards,
   createInitialState,
-  drawCurrentSlip,
   finalizeAndShufflePot,
-  getCurrentDrawer,
   getCurrentSlip,
   getInitials,
   getPlayerById,
   getSlipsByPlayer,
   getSortedLeaderboard,
   loadSavedGameState,
+  markSlipAddedToPlaylist,
   removePlayer,
   removeSlipFromPot,
   resetForRematch,
@@ -27,23 +26,28 @@ import {
   uid,
 } from "./game-state.js";
 import {
+  addSlipToSpotifyPlaylist,
   beginSpotifyLogin,
   buildSpotifyAppDeepLink,
   buildSpotifyEmbedUrl,
   buildSpotifyOpenUrl,
   clearSpotifySession,
+  createEmptySpotifyPlaylist,
   createSpotifyPlaylistFromSlips,
   getLoopbackUrl,
   getRedirectUri,
   getSavedClientId,
   getSpotifyDevices,
   getSpotifyProfile,
+  getUserSpotifyPlaylists,
   getValidAccessToken,
   handleSpotifyCallbackIfPresent,
   isFileProtocol,
   isUsingLocalhostInsteadOfLoopback,
   pauseOnSpotifyDevice,
   playOnSpotifyDevice,
+  resolveSlipSpotifyTrack,
+  searchFallbackCatalog,
   searchTracksUnified,
 } from "./spotify.js";
 import {
@@ -65,6 +69,36 @@ import {
 } from "./audio-fx.js";
 
 /* ==========================================================================
+   Persistent Phone Session Storage (survives accidental page refreshes)
+   ========================================================================== */
+
+const STORAGE_PHONE_SESSION = "guilty_tracker_phone_session_v1";
+
+function savePhoneSession(data) {
+  try {
+    localStorage.setItem(STORAGE_PHONE_SESSION, JSON.stringify(data));
+  } catch {
+    // Ignore
+  }
+}
+
+function loadPhoneSession() {
+  try {
+    const raw = localStorage.getItem(STORAGE_PHONE_SESSION);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.pin) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function clearPhoneSession() {
+  localStorage.removeItem(STORAGE_PHONE_SESSION);
+}
+
+/* ==========================================================================
    Runtime State
    ========================================================================== */
 
@@ -75,27 +109,35 @@ const runtime = {
   spotifyConnected: false,
   spotifyProfile: null,
   spotifyDevices: [],
+  spotifyPlaylists: [],
+  spotifyPlaylistsError: "",
   selectedDeviceId: "",
   spotifyPlaying: false,
   spotifyAuthBusy: false,
+  addingSlipToPlaylist: false,
   searchResults: [],
   searchLoading: false,
   searchQuery: "",
   manualEntryOpen: false,
   playlistBusy: false,
-  // Lobby view toggle: "host" | "join" (Kahoot-style PIN entry right on home screen)
+  // Audio preview auto-player
+  previewAudioEl: null,
+  previewPlayingSlipId: null,
+  // Refresh / leave protection
+  allowUnload: false,
+  // Lobby role toggle: "host" | "join"
   lobbyView: "host",
   roomOpening: false,
   roomTransport: "",
   roomHost: null,
   localHostPollTimer: null,
-  // Phone / PIN player mode (?pin=123456 or Join with PIN tab)
+  // Phone / PIN player mode
   isPhoneClient: false,
   phoneRoomPin: "",
   phoneJoining: false,
   phoneDisconnected: false,
-  phonePlayerId: sessionStorage.getItem("songpot_phone_pid") || "",
-  phonePlayerName: sessionStorage.getItem("songpot_phone_name") || "",
+  phonePlayerId: "",
+  phonePlayerName: "",
   phoneRoomView: null,
   phoneDraftSlips: [],
   phoneClient: null,
@@ -121,7 +163,7 @@ const dom = {
 };
 
 /* ==========================================================================
-   Utilities
+   Utilities & Refresh Protection
    ========================================================================== */
 
 function esc(str) {
@@ -141,6 +183,33 @@ function showToast(message, variant = "default") {
   window.setTimeout(() => {
     el.remove();
   }, 3800);
+}
+
+function isActiveGameSession() {
+  if (runtime.allowUnload) return false;
+  if (runtime.isPhoneClient && (runtime.phoneRoomView || runtime.phoneJoining)) return true;
+  if (!runtime.isPhoneClient && state.phase !== "lobby" && state.phase !== "finished") return true;
+  return false;
+}
+
+// Warn before refreshing or closing the tab during an active game
+window.addEventListener("beforeunload", (e) => {
+  if (!isActiveGameSession()) return;
+  e.preventDefault();
+  e.returnValue = "A Guilty Tracker game is in progress. Are you sure you want to leave?";
+});
+
+function stopPreviewAudio() {
+  if (runtime.previewAudioEl) {
+    try {
+      runtime.previewAudioEl.pause();
+      runtime.previewAudioEl.currentTime = 0;
+    } catch {
+      // Ignore
+    }
+    runtime.previewAudioEl = null;
+  }
+  runtime.previewPlayingSlipId = null;
 }
 
 function persistAndRender({ clearVotes = false, clearSubmissions = false } = {}) {
@@ -174,7 +243,14 @@ function updateTopbarNav() {
 
   const inPlayerJoinMode = runtime.isPhoneClient || (state.phase === "lobby" && runtime.lobbyView === "join");
   dom.phaseNav.classList.toggle("hidden", inPlayerJoinMode);
-  dom.btnResetGame.classList.toggle("hidden", runtime.isPhoneClient || state.phase === "lobby");
+
+  if (runtime.isPhoneClient && runtime.phoneRoomView) {
+    dom.btnResetGame.textContent = "Leave room";
+    dom.btnResetGame.classList.remove("hidden");
+  } else {
+    dom.btnResetGame.textContent = "New night";
+    dom.btnResetGame.classList.toggle("hidden", runtime.isPhoneClient || state.phase === "lobby");
+  }
 
   dom.phaseNav.querySelectorAll(".phase-item").forEach((item) => {
     const idx = phaseOrder.indexOf(item.dataset.phase);
@@ -184,28 +260,55 @@ function updateTopbarNav() {
 }
 
 /* ==========================================================================
-   Initialization
+   Initialization (with Automatic Session Recovery on Refresh!)
    ========================================================================== */
 
 async function init() {
   updateMuteUi();
   updateSpotifyButtonUi();
 
-  // Check if opened from a Kahoot QR code (?pin=482917 or legacy ?join=ABCD)
+  // 1) Check if opened via QR code (?pin=482917 or legacy ?join=ABCD)
   const params = new URLSearchParams(window.location.search);
   const urlPin = normalizePin(params.get("pin") || params.get("join") || "");
+  const savedPhone = loadPhoneSession();
+
   if (urlPin) {
     runtime.isPhoneClient = true;
     runtime.phoneRoomPin = urlPin;
     dom.btnOpenSpotify.classList.add("hidden");
+    // If they refreshed while already joined to this exact PIN, reconnect automatically!
+    if (savedPhone && savedPhone.pin === urlPin && savedPhone.playerName) {
+      runtime.phonePlayerId = savedPhone.playerId || "";
+      runtime.phonePlayerName = savedPhone.playerName;
+      runtime.phoneDraftSlips = Array.isArray(savedPhone.draftSlips) ? savedPhone.draftSlips : [];
+      render();
+      await connectAsPhonePlayer(urlPin, savedPhone.playerName, { silent: true });
+      return;
+    }
+    if (savedPhone?.playerName) {
+      runtime.phonePlayerName = savedPhone.playerName;
+    }
     render();
     return;
   }
 
-  // Opportunistically fetch local server.py info if running locally
+  // 2) If a phone player accidentally refreshed without ?pin in URL, auto-restore them back into their room!
+  //    (Never hijack a tab explicitly marked as the host tab when testing two tabs in one browser.)
+  if (savedPhone && savedPhone.pin && savedPhone.playerName && sessionStorage.getItem("guilty_tracker_tab_role") !== "host") {
+    runtime.isPhoneClient = true;
+    runtime.phoneRoomPin = savedPhone.pin;
+    runtime.phonePlayerId = savedPhone.playerId || "";
+    runtime.phonePlayerName = savedPhone.playerName;
+    runtime.phoneDraftSlips = Array.isArray(savedPhone.draftSlips) ? savedPhone.draftSlips : [];
+    dom.btnOpenSpotify.classList.add("hidden");
+    render();
+    await connectAsPhonePlayer(savedPhone.pin, savedPhone.playerName, { silent: true });
+    return;
+  }
+
+  // 3) Host mode startup
   runtime.serverInfo = await fetchServerInfo();
 
-  // Handle same-tab Spotify PKCE callback if returning from callback.html redirect
   const cb = await handleSpotifyCallbackIfPresent();
   if (cb.handled) {
     if (cb.ok) {
@@ -217,11 +320,11 @@ async function init() {
 
   await refreshSpotifyConnection();
 
-  // If returning to a stale saved room session where PeerJS isn't open anymore, reset roomCode cleanly
-  if (state.mode === "room" && state.phase === "collect" && !runtime.roomHost) {
-    state.phase = "lobby";
-    state.roomCode = null;
-    saveGameState(state);
+  // If the host refreshed mid-game while running a Phone Room, automatically re-open the same 6-digit PIN!
+  if (state.mode === "room" && state.roomCode && state.phase !== "lobby" && state.phase !== "finished") {
+    render();
+    await openKahootHostRoom({ preferredPin: state.roomCode, keepPhase: true });
+    return;
   }
 
   render();
@@ -233,6 +336,7 @@ async function refreshSpotifyConnection() {
     runtime.spotifyConnected = false;
     runtime.spotifyProfile = null;
     runtime.spotifyDevices = [];
+    runtime.spotifyPlaylists = [];
     updateSpotifyButtonUi();
     return;
   }
@@ -240,7 +344,7 @@ async function refreshSpotifyConnection() {
     const profile = await getSpotifyProfile();
     runtime.spotifyConnected = true;
     runtime.spotifyProfile = profile;
-    await refreshSpotifyDevices();
+    await Promise.all([refreshSpotifyDevices(), refreshSpotifyPlaylists()]);
   } catch {
     runtime.spotifyConnected = false;
     runtime.spotifyProfile = null;
@@ -262,13 +366,156 @@ async function refreshSpotifyDevices() {
   }
 }
 
+async function refreshSpotifyPlaylists() {
+  if (!runtime.spotifyConnected) return;
+  runtime.spotifyPlaylistsError = "";
+  try {
+    const list = await getUserSpotifyPlaylists();
+    runtime.spotifyPlaylists = list;
+  } catch (err) {
+    runtime.spotifyPlaylists = [];
+    if (err?.status === 403) {
+      runtime.spotifyPlaylistsError = "Reconnect Spotify once to load your existing playlists.";
+    }
+  }
+}
+
+/* ==========================================================================
+   Instant Auto-Playback + Instant Playlist Add
+   ========================================================================== */
+
+async function autoPlayAndTrackSlip(slip) {
+  if (!slip) return;
+  stopPreviewAudio();
+  runtime.spotifyPlaying = false;
+
+  // 1) Auto-add to active Spotify playlist immediately if configured
+  if (
+    runtime.spotifyConnected &&
+    state.activePlaylistId &&
+    state.autoAddToPlaylist &&
+    !(state.addedToPlaylistSlipIds || []).includes(slip.id)
+  ) {
+    addSlipImmediatelyToPlaylist(slip, { silent: true }).catch(() => {});
+  }
+
+  // 2) If Spotify is connected, immediately start playback on the host's Spotify Connect speaker!
+  if (runtime.spotifyConnected) {
+    try {
+      const resolved = await resolveSlipSpotifyTrack(slip);
+      if (resolved?.spotifyUri) {
+        slip.spotifyUri = resolved.spotifyUri;
+        if (resolved.spotifyId) slip.spotifyId = resolved.spotifyId;
+        if (resolved.spotifyUrl) slip.spotifyUrl = resolved.spotifyUrl;
+        if (!slip.artwork && resolved.artwork) slip.artwork = resolved.artwork;
+        if (!slip.previewUrl && resolved.previewUrl) slip.previewUrl = resolved.previewUrl;
+        saveGameState(state);
+
+        await refreshSpotifyDevices();
+        await playOnSpotifyDevice(resolved.spotifyUri, runtime.selectedDeviceId);
+        runtime.spotifyPlaying = true;
+        render();
+        return;
+      }
+    } catch {
+      // Fall through cleanly to instant audio preview playback if no active Premium speaker
+    }
+  }
+
+  // 3) Instant audio preview playback (auto-fetches preview from catalog if missing!)
+  let previewUrl = slip.previewUrl;
+  if (!previewUrl) {
+    try {
+      const matches = await searchFallbackCatalog(`${slip.title} ${slip.artist}`);
+      if (matches.length > 0) {
+        if (matches[0].previewUrl) {
+          slip.previewUrl = matches[0].previewUrl;
+          previewUrl = matches[0].previewUrl;
+        }
+        if (!slip.artwork && matches[0].artwork) {
+          slip.artwork = matches[0].artwork;
+        }
+        saveGameState(state);
+        render();
+      }
+    } catch {
+      // Ignore network fallback failure
+    }
+  }
+
+  if (previewUrl) {
+    startPreviewAudio(slip.id, previewUrl);
+  }
+}
+
+function startPreviewAudio(slipId, url) {
+  stopPreviewAudio();
+  // Prefer the visible <audio id="stage-preview-audio"> if rendered in the DOM
+  const existingEl = document.getElementById("stage-preview-audio");
+  const audio = existingEl || new Audio(url);
+  if (existingEl && existingEl.src !== url) {
+    existingEl.src = url;
+  }
+  runtime.previewAudioEl = audio;
+  runtime.previewPlayingSlipId = slipId;
+
+  audio.play().catch(() => {
+    // Browser blocked autoplay without gesture; user can tap Play on the audio bar
+  });
+}
+
+async function addSlipImmediatelyToPlaylist(slip, { silent = false } = {}) {
+  if (!runtime.spotifyConnected) {
+    openSpotifyModal();
+    return;
+  }
+  if (!slip) return;
+
+  runtime.addingSlipToPlaylist = true;
+  if (!silent) render();
+
+  try {
+    // If host hasn't chosen a playlist yet, create one on the spot!
+    if (!state.activePlaylistId) {
+      const dateLabel = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      const created = await createEmptySpotifyPlaylist({
+        name: `Guilty Tracker (${dateLabel})`,
+        description: `Tracks from tonight's Guilty Tracker game with ${state.players.map((p) => p.name).join(", ")}.`,
+        isPublic: false,
+      });
+      state.activePlaylistId = created.id;
+      state.activePlaylistName = created.name;
+      state.activePlaylistUrl = created.url;
+      state.lastPlaylistUrl = created.url;
+      runtime.spotifyPlaylists = [created, ...runtime.spotifyPlaylists];
+    }
+
+    const resolved = await addSlipToSpotifyPlaylist(state.activePlaylistId, slip);
+    if (resolved?.spotifyUri) slip.spotifyUri = resolved.spotifyUri;
+    if (resolved?.spotifyId) slip.spotifyId = resolved.spotifyId;
+    if (resolved?.spotifyUrl) slip.spotifyUrl = resolved.spotifyUrl;
+    if (!slip.artwork && resolved?.artwork) slip.artwork = resolved.artwork;
+
+    markSlipAddedToPlaylist(state, slip.id);
+    saveGameState(state);
+    showToast(`Added "${slip.title}" to ${state.activePlaylistName || "Spotify playlist"}.`, "success");
+  } catch (err) {
+    if (!silent) {
+      showToast(err.message || "Could not add song to Spotify playlist.", "error");
+    }
+  } finally {
+    runtime.addingSlipToPlaylist = false;
+    render();
+  }
+}
+
 /* ==========================================================================
    Topbar & Modal Global Listeners
    ========================================================================== */
 
 dom.btnBrandHome.addEventListener("click", () => {
   if (runtime.isPhoneClient) {
-    if (window.confirm("Leave this game room and return to the start screen?")) {
+    if (window.confirm("Are you sure you want to leave this Guilty Tracker room?")) {
       leavePhoneRoom();
     }
     return;
@@ -278,7 +525,8 @@ dom.btnBrandHome.addEventListener("click", () => {
     render();
     return;
   }
-  if (window.confirm("Return to club setup? Current round progress will be cleared.")) {
+  if (window.confirm("Are you sure you want to leave the current game and return to setup?")) {
+    stopPreviewAudio();
     closeHostRoom();
     resetForRematch(state);
     state.roomCode = null;
@@ -287,13 +535,20 @@ dom.btnBrandHome.addEventListener("click", () => {
 });
 
 dom.btnResetGame.addEventListener("click", () => {
-  if (window.confirm("Start a brand new club night?")) {
+  if (runtime.isPhoneClient) {
+    if (window.confirm("Are you sure you want to leave this room?")) {
+      leavePhoneRoom();
+    }
+    return;
+  }
+  if (window.confirm("Are you sure you want to end this game and start a brand new night?")) {
+    stopPreviewAudio();
     closeHostRoom();
     clearSavedGameState();
     state = createInitialState();
     runtime.lobbyView = "host";
     render();
-    showToast("Ready for a fresh club night.");
+    showToast("Ready for a fresh Guilty Tracker night.");
   }
 });
 
@@ -323,7 +578,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ==========================================================================
-   Spotify Modal (Popup Callback Window + Static Callback Ready)
+   Spotify Modal (Popup Callback + Device Picker + Target Playlist Selector)
    ========================================================================== */
 
 function openSpotifyModal() {
@@ -333,6 +588,63 @@ function openSpotifyModal() {
 
 function closeSpotifyModal() {
   dom.spotifyModal.classList.add("hidden");
+}
+
+function renderPlaylistSelectorHtml(selectId = "target-playlist-select") {
+  const options = runtime.spotifyPlaylists
+    .map(
+      (pl) =>
+        `<option value="${esc(pl.id)}" ${pl.id === state.activePlaylistId ? "selected" : ""}>${esc(pl.name)}</option>`
+    )
+    .join("");
+
+  return `
+    <div class="playlist-inline-bar">
+      <select class="select-input" id="${esc(selectId)}" aria-label="Target Spotify playlist">
+        <option value="">Create new playlist automatically</option>
+        ${options}
+      </select>
+      <button type="button" class="btn-secondary" data-create-new-playlist style="min-height: 38px; padding: 0 14px;">+ New playlist</button>
+    </div>
+    ${runtime.spotifyPlaylistsError ? `<p class="small-note" style="margin-top: 6px; color: var(--coral);">${esc(runtime.spotifyPlaylistsError)}</p>` : ""}
+  `;
+}
+
+function wirePlaylistSelector(root, selectId = "target-playlist-select") {
+  root.querySelector(`#${selectId}`)?.addEventListener("change", (e) => {
+    const id = e.target.value;
+    const found = runtime.spotifyPlaylists.find((p) => p.id === id);
+    state.activePlaylistId = found ? found.id : "";
+    state.activePlaylistName = found ? found.name : "";
+    state.activePlaylistUrl = found ? found.url : "";
+    saveGameState(state);
+    render();
+    if (!dom.spotifyModal.classList.contains("hidden")) renderSpotifyModalBody();
+  });
+
+  root.querySelector("[data-create-new-playlist]")?.addEventListener("click", async () => {
+    const defaultName = `Guilty Tracker (${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })})`;
+    const customName = window.prompt("New Spotify playlist name:", defaultName);
+    if (!customName || !customName.trim()) return;
+    try {
+      const created = await createEmptySpotifyPlaylist({
+        name: customName.trim(),
+        description: "Songs played during Guilty Tracker.",
+        isPublic: false,
+      });
+      runtime.spotifyPlaylists = [created, ...runtime.spotifyPlaylists];
+      state.activePlaylistId = created.id;
+      state.activePlaylistName = created.name;
+      state.activePlaylistUrl = created.url;
+      state.lastPlaylistUrl = created.url;
+      saveGameState(state);
+      showToast(`Playlist "${created.name}" created and selected!`, "success");
+      render();
+      if (!dom.spotifyModal.classList.contains("hidden")) renderSpotifyModalBody();
+    } catch (err) {
+      showToast(err.message || "Could not create Spotify playlist.", "error");
+    }
+  });
 }
 
 function renderSpotifyModalBody() {
@@ -357,9 +669,10 @@ function renderSpotifyModalBody() {
       <div class="notice-banner is-success">
         Signed in as <strong>${esc(runtime.spotifyProfile.display_name || runtime.spotifyProfile.id)}</strong> (${esc(runtime.spotifyProfile.product || "Spotify")}).
       </div>
+
       <div class="section-block">
         <h3>Playback speaker (Spotify Connect)</h3>
-        <p class="small-note">Plays full songs directly on your selected Spotify device when a slip is drawn.</p>
+        <p class="small-note">Songs play automatically on your chosen Spotify speaker the moment you start a round.</p>
         <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 10px;">
           ${devicesHtml}
           <div style="display: flex; gap: 10px; flex-wrap: wrap;">
@@ -368,19 +681,35 @@ function renderSpotifyModalBody() {
           </div>
         </div>
       </div>
-      ${
-        state.slips.length > 0
-          ? `<div class="section-block">
-              <h3>Export current pot as Spotify playlist</h3>
-              <p class="small-note">Creates a shuffled playlist in your Spotify library from all ${state.slips.length} song slips.</p>
-              <div style="margin-top: 12px;">
-                <button type="button" class="btn-primary" id="btn-modal-export-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
-                  ${runtime.playlistBusy ? "Creating playlist..." : "Create shuffled Spotify playlist"}
+
+      <div class="section-block">
+        <h3>Live Spotify playlist</h3>
+        <p class="small-note" style="margin-bottom: 10px;">Pick an existing playlist or create a new one so songs can be added immediately.</p>
+        ${renderPlaylistSelectorHtml("modal-playlist-select")}
+        <label class="switch-row" style="margin-top: 12px;">
+          <span class="switch-copy">
+            <span class="switch-title">Auto-add songs as they play</span>
+            <span class="switch-desc">Each song is added immediately when its round starts.</span>
+          </span>
+          <input type="checkbox" class="switch-input" id="modal-toggle-autoadd" ${state.autoAddToPlaylist ? "checked" : ""} />
+        </label>
+
+        ${
+          state.slips.length > 0
+            ? `<div style="margin-top: 14px;">
+                <button type="button" class="btn-primary btn-block" id="btn-modal-export-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
+                  ${
+                    runtime.playlistBusy
+                      ? "Adding songs to Spotify..."
+                      : state.activePlaylistId
+                        ? `Add all ${state.slips.length} songs to "${esc(state.activePlaylistName)}"`
+                        : `Create playlist with all ${state.slips.length} songs`
+                  }
                 </button>
-              </div>
-            </div>`
-          : ""
-      }
+              </div>`
+            : ""
+        }
+      </div>
     `;
 
     dom.spotifyModalBody.querySelector("#modal-device-select")?.addEventListener("change", (e) => {
@@ -389,7 +718,7 @@ function renderSpotifyModalBody() {
     });
 
     dom.spotifyModalBody.querySelector("#btn-refresh-devices")?.addEventListener("click", async () => {
-      await refreshSpotifyDevices();
+      await Promise.all([refreshSpotifyDevices(), refreshSpotifyPlaylists()]);
       renderSpotifyModalBody();
       render();
       showToast(
@@ -404,10 +733,19 @@ function renderSpotifyModalBody() {
       runtime.spotifyConnected = false;
       runtime.spotifyProfile = null;
       runtime.spotifyDevices = [];
+      runtime.spotifyPlaylists = [];
       updateSpotifyButtonUi();
       renderSpotifyModalBody();
       render();
       showToast("Disconnected from Spotify.");
+    });
+
+    wirePlaylistSelector(dom.spotifyModalBody, "modal-playlist-select");
+
+    dom.spotifyModalBody.querySelector("#modal-toggle-autoadd")?.addEventListener("change", (e) => {
+      state.autoAddToPlaylist = e.target.checked;
+      saveGameState(state);
+      render();
     });
 
     dom.spotifyModalBody.querySelector("#btn-modal-export-playlist")?.addEventListener("click", handleCreatePlaylist);
@@ -418,7 +756,7 @@ function renderSpotifyModalBody() {
     ${
       onFile
         ? `<div class="notice-banner">
-            You opened SongPot directly from a file folder. Start <strong>python server.py</strong> and open <strong>http://127.0.0.1:8080</strong> (or deploy to GitHub Pages) to sign in with Spotify.
+            You opened Guilty Tracker directly from a file folder. Start <strong>python server.py</strong> and open <strong>http://127.0.0.1:8080</strong> (or your GitHub Pages URL) to sign in with Spotify.
           </div>`
         : ""
     }
@@ -432,8 +770,8 @@ function renderSpotifyModalBody() {
           </div>`
         : ""
     }
-    <p>Connect your Spotify account for live Spotify track search, one-tap playback on your club speaker, and automatic shuffled Spotify playlist export.</p>
-    <p class="small-note">No Spotify app yet? SongPot still works right away with Hitster-style QR codes, pasted Spotify links, embedded players, and live song search.</p>
+    <p>Connect your Spotify account for automatic song playback on your club speaker, live Spotify search, and instant adding to any Spotify playlist.</p>
+    <p class="small-note">No Spotify app yet? Guilty Tracker still plays instant audio previews and Hitster-style QR codes right away.</p>
 
     <div class="section-block">
       <h3>Quick one-time setup</h3>
@@ -504,26 +842,42 @@ async function handleCreatePlaylist() {
     return;
   }
 
+  // Filter out tracks already added to the target playlist so we don't duplicate
+  const toAdd = state.activePlaylistId
+    ? slipsInOrder.filter((s) => !(state.addedToPlaylistSlipIds || []).includes(s.id))
+    : slipsInOrder;
+
+  if (toAdd.length === 0) {
+    showToast("All songs are already in this playlist!", "success");
+    if (state.activePlaylistUrl) window.open(state.activePlaylistUrl, "_blank", "noopener");
+    return;
+  }
+
   runtime.playlistBusy = true;
   render();
   if (!dom.spotifyModal.classList.contains("hidden")) renderSpotifyModalBody();
 
   try {
     const dateLabel = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" });
-    const res = await createSpotifyPlaylistFromSlips(slipsInOrder, {
-      name: `SongPot Club Night (${dateLabel})`,
-      description: `Shuffled tracks from SongPot with ${state.players.map((p) => p.name).join(", ")}.`,
+    const res = await createSpotifyPlaylistFromSlips(toAdd, {
+      name: state.activePlaylistName || `Guilty Tracker (${dateLabel})`,
+      description: `Shuffled tracks from Guilty Tracker with ${state.players.map((p) => p.name).join(", ")}.`,
       isPublic: false,
+      existingPlaylistId: state.activePlaylistId || "",
     });
+    state.activePlaylistId = res.id;
+    state.activePlaylistName = res.name;
+    state.activePlaylistUrl = res.url;
     state.lastPlaylistUrl = res.url;
+    for (const s of toAdd) markSlipAddedToPlaylist(state, s.id);
     saveGameState(state);
     showToast(
-      `Playlist created with ${res.addedCount} track${res.addedCount === 1 ? "" : "s"}.`,
+      `Added ${res.addedCount} track${res.addedCount === 1 ? "" : "s"} to "${res.name}".`,
       "success"
     );
     window.open(res.url, "_blank", "noopener");
   } catch (err) {
-    showToast(err.message || "Could not create Spotify playlist.", "error");
+    showToast(err.message || "Could not update Spotify playlist.", "error");
   } finally {
     runtime.playlistBusy = false;
     render();
@@ -566,7 +920,7 @@ function closeScoreboardModal() {
 }
 
 /* ==========================================================================
-   Host Kahoot-Style PIN Room Engine (PeerJS WebRTC + Optional Local Mirror)
+   Host Kahoot-Style PIN Room Engine (PeerJS + Local Fallback + Same-PIN Recovery)
    ========================================================================== */
 
 function buildSanitizedPlayerView(playerId) {
@@ -580,7 +934,6 @@ function buildSanitizedPlayerView(playerId) {
   let safeRound = null;
   if (state.phase === "round") {
     const slip = getCurrentSlip(state);
-    const drawer = getCurrentDrawer(state);
     const owner = slip ? getPlayerById(state, slip.playerId) : null;
     if (slip) {
       const revealed = state.roundSubPhase === "reveal";
@@ -589,16 +942,14 @@ function buildSanitizedPlayerView(playerId) {
       safeRound = {
         roundNumber: state.roundIndex + 1,
         totalRounds: state.potOrder.length,
-        drawerId: drawer?.id || null,
-        drawerName: drawer?.name || "",
-        slipDrawn: state.roundSubPhase !== "draw",
+        slipDrawn: true,
         revealed,
         isMySong: slip.playerId === playerId,
         ownerId: revealed ? slip.playerId : null,
         ownerName: revealed ? owner?.name || "" : null,
         myGuessCorrect: Boolean(myEntry?.isCorrect),
         sneakyBonusEarned: Boolean(revealed && slip.playerId === playerId && latest?.sneakyAwarded),
-        title: revealed || !state.hideTitleUntilReveal ? slip.title : "Mystery slip",
+        title: revealed || !state.hideTitleUntilReveal ? slip.title : "Mystery track",
         artist: revealed || !state.hideTitleUntilReveal ? slip.artist : "Listen closely",
         artwork: revealed || !state.hideTitleUntilReveal ? slip.artwork || "" : "",
       };
@@ -620,7 +971,7 @@ function buildSanitizedPlayerView(playerId) {
   };
 }
 
-async function openKahootHostRoom() {
+async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {}) {
   closeHostRoom();
   runtime.roomOpening = true;
   render();
@@ -673,14 +1024,21 @@ async function openKahootHostRoom() {
   });
 
   try {
-    const res = await host.open(state);
+    const res = await host.open(state, { preferredPin });
     runtime.roomHost = host;
     runtime.roomTransport = res.transport;
+    sessionStorage.setItem("guilty_tracker_tab_role", "host");
     state.roomCode = res.pin;
-    state.phase = "collect";
+    if (!keepPhase) {
+      state.phase = "collect";
+    }
     saveGameState(state);
     startLocalHostMirrorPolling();
-    showToast(`Room live! Share Game PIN ${formatPinDisplay(res.pin)}.`, "success");
+    if (keepPhase) {
+      showToast(`Restored room PIN ${formatPinDisplay(res.pin)}.`, "success");
+    } else {
+      showToast(`Room live! Share Game PIN ${formatPinDisplay(res.pin)}.`, "success");
+    }
   } catch (err) {
     host.close();
     showToast(err.message || "Could not open room.", "error");
@@ -693,7 +1051,6 @@ async function openKahootHostRoom() {
 async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = false } = {}) {
   if (!runtime.roomHost || !state.roomCode) return;
   const slip = state.phase === "round" ? getCurrentSlip(state) : null;
-  const drawer = state.phase === "round" ? getCurrentDrawer(state) : null;
   const owner = slip ? getPlayerById(state, slip.playerId) : null;
 
   await runtime.roomHost.syncLocalMirror({
@@ -709,9 +1066,7 @@ async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = fa
         ? {
             roundNumber: state.roundIndex + 1,
             totalRounds: state.potOrder.length,
-            drawerId: drawer?.id || null,
-            drawerName: drawer?.name || "",
-            slipDrawn: state.roundSubPhase !== "draw",
+            slipDrawn: true,
             revealed: state.roundSubPhase === "reveal",
             ownerId: slip.playerId,
             ownerName: owner?.name || "",
@@ -843,7 +1198,7 @@ function renderPotVisualHtml(slipCount, maxVisual = 12) {
 }
 
 /* ==========================================================================
-   View 1: Lobby (Host a Club Night OR Join with Kahoot Game PIN)
+   View 1: Lobby (Host Controls Music OR Join with Kahoot Game PIN)
    ========================================================================== */
 
 function renderLobby() {
@@ -862,8 +1217,8 @@ function renderLobby() {
     dom.main.innerHTML = `
       ${roleSwitcherHtml}
       <section class="handoff-stage" style="margin-top: 8px;">
-        <h1>Join a club room</h1>
-        <p>Enter the 6-digit Game PIN shown on the host screen and your name, just like Kahoot.</p>
+        <h1>Join Guilty Tracker</h1>
+        <p>Enter the 6-digit Game PIN shown on the host screen and your name.</p>
 
         <form id="lobby-pin-join-form" style="display: flex; flex-direction: column; gap: 14px; max-width: 360px; margin: 0 auto; text-align: left;">
           <div class="field">
@@ -901,8 +1256,8 @@ function renderLobby() {
     <section class="workspace-grid">
       <div class="surface-panel">
         <div class="lobby-head">
-          <h1>Pass the pot, play the track, guess who picked it</h1>
-          <p>Everyone secretly drops songs into the club pot. Take turns pulling a slip, spin it on Spotify, and score points for spotting whose song it is.</p>
+          <h1>Drop your guilty pleasures, guess who picked them</h1>
+          <p>Everyone secretly adds songs to the pot. One host controls the music, plays each track immediately, and everyone scores points for guessing whose song it is.</p>
         </div>
 
         <div class="section-block">
@@ -929,7 +1284,7 @@ function renderLobby() {
                     )
                     .join("")}
                 </ul>`
-              : `<p class="small-note" style="margin-top: 14px;">Add at least 2 players here, or choose Phone room below to host a live Game PIN &amp; QR code.</p>`
+              : `<p class="small-note" style="margin-top: 14px;">Add at least 2 players here, or pick Phone room below so everyone joins with a 6-digit Game PIN.</p>`
           }
         </div>
 
@@ -937,10 +1292,10 @@ function renderLobby() {
           <h2>Game setup</h2>
           <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-top: 12px;">
             <div class="field">
-              <label>How you play</label>
+              <label>How players join</label>
               <div class="segmented" role="radiogroup" aria-label="Play mode">
                 <input type="radio" name="playMode" id="mode-pass" value="pass" ${state.mode === "pass" ? "checked" : ""} />
-                <label for="mode-pass">Pass the pot</label>
+                <label for="mode-pass">Single device</label>
                 <input type="radio" name="playMode" id="mode-room" value="room" ${state.mode === "room" ? "checked" : ""} />
                 <label for="mode-room">Phone room</label>
               </div>
@@ -1009,10 +1364,10 @@ function renderLobby() {
           <p class="small-note" style="margin-top: 6px;">
             ${
               state.mode === "room"
-                ? "Generates a 6-digit Kahoot-style Game PIN and QR code so players join straight from their phones."
+                ? "Generates a 6-digit Kahoot-style Game PIN and QR code while you control the music on this host screen."
                 : runtime.spotifyConnected
-                  ? "Spotify is connected for live search, speaker playback, and playlist export."
-                  : "Play right away with Hitster-style QR codes and links, or connect Spotify above for full playback and playlist export."
+                  ? "Spotify is connected for instant playback and live playlist adding."
+                  : "Plays instant previews and Hitster QR codes right away, or connect Spotify above for full playback and live playlist adding."
             }
           </p>
         </div>
@@ -1123,7 +1478,7 @@ function wireLobbyRoleSwitcher() {
 }
 
 /* ==========================================================================
-   View 2: Fill the Pot (Pass-the-Pot OR Kahoot PIN Room Lobby)
+   View 2: Fill the Pot (Single-Device Entry OR Kahoot PIN Room Lobby)
    ========================================================================== */
 
 function renderCollect() {
@@ -1147,9 +1502,9 @@ function renderCollect() {
     dom.main.innerHTML = `
       <section class="handoff-stage">
         <div class="handoff-avatar" style="background-color: ${esc(currentPlayer.color)}">${esc(getInitials(currentPlayer.name))}</div>
-        <h1>Pass to ${esc(currentPlayer.name)}</h1>
+        <h1>${esc(currentPlayer.name)}'s turn to add songs</h1>
         <p>Player ${state.collectPlayerIndex + 1} of ${state.players.length}. Keep the screen angled away while you drop ${state.songsPerPlayer} secret ${state.songsPerPlayer === 1 ? "song" : "songs"} into the pot.</p>
-        <button type="button" class="btn-primary" id="btn-open-turn">I'm ${esc(currentPlayer.name)}, open my slips</button>
+        <button type="button" class="btn-primary" id="btn-open-turn">I'm ${esc(currentPlayer.name)}, add my songs</button>
       </section>
     `;
 
@@ -1179,7 +1534,7 @@ function renderCollect() {
               ${
                 remaining > 0
                   ? `Drop ${remaining} more ${remaining === 1 ? "song" : "songs"} into the pot.`
-                  : "All slips dropped. Hide your screen and pass it on."
+                  : "All slips dropped. Hide your screen before continuing."
               }
             </p>
           </div>
@@ -1256,7 +1611,7 @@ function renderCollect() {
           ${
             isLastPlayer
               ? "Seal & shuffle the pot"
-              : `Done, pass to ${esc(state.players[state.collectPlayerIndex + 1].name)}`
+              : `Next player: ${esc(state.players[state.collectPlayerIndex + 1].name)}`
           }
         </button>
       </aside>
@@ -1388,19 +1743,19 @@ function wireSongEntryListeners(playerId, onAdded) {
 function renderCollectRoomHost() {
   const pinFormatted = formatPinDisplay(state.roomCode);
   const joinUrl = buildJoinUrl(state.roomCode, runtime.serverInfo);
-  const qrSvg = renderQRSvg(joinUrl, { ariaLabel: `Join SongPot room PIN ${pinFormatted}` });
+  const qrSvg = renderQRSvg(joinUrl, { ariaLabel: `Join Guilty Tracker PIN ${pinFormatted}` });
   const isLocalHost = window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
 
   dom.main.innerHTML = `
     <section class="workspace-grid">
       <div class="surface-panel">
         <h1>Join with Game PIN or QR code</h1>
-        <p>Players scan the QR code or open SongPot on their phone, tap <strong>Join with Game PIN</strong>, enter <strong>${esc(pinFormatted)}</strong>, and secretly drop ${state.songsPerPlayer} ${state.songsPerPlayer === 1 ? "song" : "songs"} into the pot.</p>
+        <p>Players scan the QR code or open Guilty Tracker on their phone, tap <strong>Join with Game PIN</strong>, enter <strong>${esc(pinFormatted)}</strong>, and secretly drop ${state.songsPerPlayer} ${state.songsPerPlayer === 1 ? "song" : "songs"} into the pot.</p>
 
         ${
           isLocalHost
             ? `<div class="notice-banner" style="margin-top: 14px;">
-                Hosting on your laptop right now. For phones on 4G/5G or strict club Wi-Fi, enable GitHub Pages on your repository so everyone opens the same HTTPS link and joins with the PIN from anywhere.
+                Hosting locally on your laptop. For phones on 4G/5G or outside your Wi-Fi, open Guilty Tracker via GitHub Pages / Netlify so everyone joins the same PIN from anywhere.
               </div>`
             : ""
         }
@@ -1451,7 +1806,7 @@ function renderCollectRoomHost() {
 
   document.getElementById("btn-copy-pin")?.addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(`Join SongPot! PIN: ${pinFormatted} — ${joinUrl}`);
+      await navigator.clipboard.writeText(`Join Guilty Tracker! PIN: ${pinFormatted} - ${joinUrl}`);
       showToast("Game PIN and link copied.", "success");
     } catch {
       showToast(`Game PIN: ${pinFormatted}`);
@@ -1470,37 +1825,68 @@ function renderCollectRoomHost() {
 }
 
 /* ==========================================================================
-   View 3: Pot Ready
+   View 3: Pot Ready (1 Host Controls Music + Live Spotify Playlist Selector)
    ========================================================================== */
 
 function renderPotReady() {
-  const firstDrawer = state.players[0];
-
   dom.main.innerHTML = `
     <section class="handoff-stage" style="max-width: 640px;">
       ${renderPotVisualHtml(state.potOrder.length)}
       <h1 style="margin-top: 12px;">The pot is shuffled</h1>
-      <p>${state.potOrder.length} secret song ${state.potOrder.length === 1 ? "slip is" : "slips are"} mixed and ready for ${state.players.length} players. Every time the pot reaches someone, they draw one slip, play it on Spotify, and everyone guesses who put it in.</p>
+      <p>${state.potOrder.length} secret ${state.potOrder.length === 1 ? "song is" : "songs are"} mixed for ${state.players.length} players. As host, you control the music: each song starts playing automatically as soon as its round begins.</p>
 
-      <div style="display: flex; flex-direction: column; gap: 12px; max-width: 360px; margin: 0 auto;">
+      ${
+        runtime.spotifyConnected
+          ? `<div style="text-align: left; margin: 0 auto 22px; max-width: 480px;">
+              <h3 style="margin-bottom: 8px;">Add immediately to Spotify playlist</h3>
+              ${renderPlaylistSelectorHtml("pot-ready-playlist-select")}
+              <label class="switch-row" style="margin-top: 8px;">
+                <span class="switch-copy">
+                  <span class="switch-title">Auto-add each song as it plays</span>
+                  <span class="switch-desc">Tracks are added one by one so nobody can peek ahead.</span>
+                </span>
+                <input type="checkbox" class="switch-input" id="pot-toggle-autoadd" ${state.autoAddToPlaylist ? "checked" : ""} />
+              </label>
+            </div>`
+          : ""
+      }
+
+      <div style="display: flex; flex-direction: column; gap: 12px; max-width: 380px; margin: 0 auto;">
         <button type="button" class="btn-primary btn-block" id="btn-begin-round-1">
-          Hand the pot to ${esc(firstDrawer ? firstDrawer.name : "Player 1")}
+          Play Round 1 immediately
         </button>
 
         ${
           runtime.spotifyConnected
             ? `<button type="button" class="btn-secondary btn-block" id="btn-pre-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
-                ${runtime.playlistBusy ? "Building Spotify playlist..." : "Create shuffled Spotify playlist now"}
+                ${
+                  runtime.playlistBusy
+                    ? "Adding all songs to Spotify..."
+                    : state.activePlaylistId
+                      ? `Add all ${state.potOrder.length} songs to "${esc(state.activePlaylistName)}" now`
+                      : "Create shuffled Spotify playlist now"
+                }
               </button>`
-            : `<button type="button" class="text-btn" id="btn-connect-for-playlist">Connect Spotify to export a shuffled playlist</button>`
+            : `<button type="button" class="text-btn" id="btn-connect-for-playlist">Connect Spotify for full autoplay &amp; live playlist adding</button>`
         }
       </div>
     </section>
   `;
 
+  if (runtime.spotifyConnected) {
+    wirePlaylistSelector(dom.main, "pot-ready-playlist-select");
+    document.getElementById("pot-toggle-autoadd")?.addEventListener("change", (e) => {
+      state.autoAddToPlaylist = e.target.checked;
+      saveGameState(state);
+    });
+  }
+
   document.getElementById("btn-begin-round-1").addEventListener("click", () => {
+    playPaperDraw();
     beginRoundLoop(state);
-    persistAndRender();
+    persistAndRender({ clearVotes: true });
+    const slip = getCurrentSlip(state);
+    autoPlayAndTrackSlip(slip);
   });
 
   document.getElementById("btn-pre-playlist")?.addEventListener("click", handleCreatePlaylist);
@@ -1508,65 +1894,45 @@ function renderPotReady() {
 }
 
 /* ==========================================================================
-   View 4: Round Loop (Draw -> Play & Guess -> Reveal)
+   View 4: Round Loop (1 Host Controls Music -> Instant Autoplay -> Reveal)
    ========================================================================== */
 
 function renderRound() {
   const slip = getCurrentSlip(state);
-  const drawer = getCurrentDrawer(state);
-  if (!slip || !drawer) {
+  if (!slip) {
+    stopPreviewAudio();
     state.phase = "finished";
     persistAndRender();
     return;
   }
 
-  const remainingInPot = state.potOrder.length - state.roundIndex;
+  // Upgrade any old saved "draw" sub-phase smoothly straight into playing
+  if (state.roundSubPhase === "draw") {
+    state.roundSubPhase = "playing";
+  }
+
   const pinBadgeText = state.mode === "room" && state.roomCode ? ` · PIN ${formatPinDisplay(state.roomCode)}` : "";
 
-  if (state.roundSubPhase === "draw") {
-    dom.main.innerHTML = `
-      <section class="handoff-stage" style="max-width: 620px;">
-        <p class="small-note" style="margin: 0 auto 14px;">Round ${state.roundIndex + 1} of ${state.potOrder.length} · ${remainingInPot} ${remainingInPot === 1 ? "slip" : "slips"} left${esc(pinBadgeText)}</p>
-        ${renderPotVisualHtml(remainingInPot)}
-        <h1 style="margin-top: 10px;">The pot is with ${esc(drawer.name)}</h1>
-        <p>Reach in and pull out one folded paper slip to spin on Spotify.</p>
-        <div style="display: flex; flex-direction: column; align-items: center; gap: 12px;">
-          <button type="button" class="btn-primary" id="btn-draw-slip">Pull a slip from the pot</button>
-          ${state.roundIndex > 0 ? `<button type="button" class="text-btn" id="btn-open-standings">View club standings</button>` : ""}
-        </div>
-      </section>
-    `;
-
-    document.getElementById("btn-draw-slip").addEventListener("click", () => {
-      playPaperDraw();
-      drawCurrentSlip(state);
-      runtime.spotifyPlaying = false;
-      persistAndRender({ clearVotes: true });
-    });
-
-    document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
-    return;
-  }
-
   if (state.roundSubPhase === "playing") {
-    renderRoundPlaying(slip, drawer, pinBadgeText);
+    renderRoundPlaying(slip, pinBadgeText);
     return;
   }
 
-  renderRoundReveal(slip, drawer);
+  renderRoundReveal(slip, pinBadgeText);
 }
 
-function renderRoundPlaying(slip, drawer, pinBadgeText) {
+function renderRoundPlaying(slip, pinBadgeText) {
   const blind = state.hideTitleUntilReveal;
   const spotifyOpenUrl = buildSpotifyOpenUrl(slip);
   const spotifyAppLink = buildSpotifyAppDeepLink(slip);
   const spotifyEmbedUrl = buildSpotifyEmbedUrl(slip);
   const qrSvg = renderQRSvg(spotifyOpenUrl, { ariaLabel: `Open ${slip.title} on Spotify` });
   const votedCount = Object.keys(state.currentVotes).length;
+  const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
 
   dom.main.innerHTML = `
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap;">
-      <p class="small-note" style="margin: 0;">Round ${state.roundIndex + 1} of ${state.potOrder.length} · Drawn by <strong>${esc(drawer.name)}</strong>${esc(pinBadgeText)}</p>
+      <p class="small-note" style="margin: 0;">Round ${state.roundIndex + 1} of ${state.potOrder.length} · Host DJ controls${esc(pinBadgeText)}</p>
       <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
     </div>
 
@@ -1577,10 +1943,10 @@ function renderRoundPlaying(slip, drawer, pinBadgeText) {
             ${
               !blind && slip.artwork
                 ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />`
-                : `<div class="slip-vinyl-placeholder ${runtime.spotifyPlaying ? "is-spinning" : ""}" aria-hidden="true"></div>`
+                : `<div class="slip-vinyl-placeholder is-spinning" aria-hidden="true"></div>`
             }
             <div class="slip-meta">
-              <h1 class="slip-title" style="font-size: var(--text-heading);">${esc(blind ? "Mystery slip" : slip.title)}</h1>
+              <h1 class="slip-title" style="font-size: var(--text-heading);">${esc(blind ? "Mystery track" : slip.title)}</h1>
               <div class="slip-artist">${esc(blind ? "Listen closely, title reveals after votes" : slip.artist)}</div>
             </div>
           </div>
@@ -1594,9 +1960,20 @@ function renderRoundPlaying(slip, drawer, pinBadgeText) {
               ${runtime.spotifyPlaying ? "Restart on Spotify" : "Play on Spotify"}
             </button>
             <button type="button" class="btn-secondary" id="btn-spotify-pause">Pause</button>
+            <button type="button" class="btn-secondary" id="btn-instant-add-playlist" ${runtime.addingSlipToPlaylist ? "disabled" : ""}>
+              ${
+                runtime.addingSlipToPlaylist
+                  ? "Adding..."
+                  : isInPlaylist
+                    ? "In playlist"
+                    : state.activePlaylistName
+                      ? `+ Add to ${esc(state.activePlaylistName)}`
+                      : "+ Add to playlist"
+              }
+            </button>
             ${
               runtime.spotifyDevices.length > 0
-                ? `<select class="select-input" id="stage-device-select" style="width: auto; flex: 1; min-width: 180px;">
+                ? `<select class="select-input" id="stage-device-select" style="width: auto; flex: 1; min-width: 170px;">
                     ${runtime.spotifyDevices
                       .map(
                         (d) =>
@@ -1611,17 +1988,17 @@ function renderRoundPlaying(slip, drawer, pinBadgeText) {
         }
 
         ${
-          spotifyEmbedUrl && !blind
-            ? `<iframe class="spotify-embed-frame" src="${esc(spotifyEmbedUrl)}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" title="Spotify player"></iframe>`
+          slip.previewUrl
+            ? `<div>
+                <p class="small-note" style="margin-bottom: 6px;">Now playing preview (auto-started)</p>
+                <audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>
+              </div>`
             : ""
         }
 
         ${
-          slip.previewUrl
-            ? `<div>
-                <p class="small-note" style="margin-bottom: 6px;">Instant 30-second audio preview</p>
-                <audio class="preview-audio" controls src="${esc(slip.previewUrl)}"></audio>
-              </div>`
+          spotifyEmbedUrl && !blind
+            ? `<iframe class="spotify-embed-frame" src="${esc(spotifyEmbedUrl)}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" title="Spotify player"></iframe>`
             : ""
         }
 
@@ -1664,6 +2041,12 @@ function renderRoundPlaying(slip, drawer, pinBadgeText) {
     </section>
   `;
 
+  // Sync audio element reference if already rendered
+  const stageAudio = document.getElementById("stage-preview-audio");
+  if (stageAudio && runtime.previewPlayingSlipId === slip.id) {
+    runtime.previewAudioEl = stageAudio;
+  }
+
   document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
 
   document.getElementById("stage-device-select")?.addEventListener("change", (e) => {
@@ -1682,24 +2065,20 @@ function renderRoundPlaying(slip, drawer, pinBadgeText) {
 
   document.getElementById("btn-spotify-play")?.addEventListener("click", async () => {
     try {
-      let uri = slip.spotifyUri;
-      if (!uri) {
-        const matches = await searchTracksUnified(`${slip.title} ${slip.artist}`, true);
-        if (matches.length > 0 && matches[0].spotifyUri) {
-          uri = matches[0].spotifyUri;
-          slip.spotifyUri = uri;
-          slip.spotifyId = matches[0].spotifyId;
-          slip.spotifyUrl = matches[0].spotifyUrl;
-          if (!slip.artwork && matches[0].artwork) slip.artwork = matches[0].artwork;
-          saveGameState(state);
-        }
-      }
-      if (!uri) {
+      const resolved = await resolveSlipSpotifyTrack(slip);
+      if (!resolved?.spotifyUri) {
         showToast("Could not find a Spotify track URI. Use the Open in Spotify button below.", "error");
         return;
       }
+      slip.spotifyUri = resolved.spotifyUri;
+      if (resolved.spotifyId) slip.spotifyId = resolved.spotifyId;
+      if (resolved.spotifyUrl) slip.spotifyUrl = resolved.spotifyUrl;
+      if (!slip.artwork && resolved.artwork) slip.artwork = resolved.artwork;
+      saveGameState(state);
+
       await refreshSpotifyDevices();
-      await playOnSpotifyDevice(uri, runtime.selectedDeviceId);
+      await playOnSpotifyDevice(resolved.spotifyUri, runtime.selectedDeviceId);
+      stopPreviewAudio();
       runtime.spotifyPlaying = true;
       render();
       showToast("Playing on Spotify.", "success");
@@ -1709,6 +2088,7 @@ function renderRoundPlaying(slip, drawer, pinBadgeText) {
   });
 
   document.getElementById("btn-spotify-pause")?.addEventListener("click", async () => {
+    stopPreviewAudio();
     try {
       await pauseOnSpotifyDevice(runtime.selectedDeviceId);
       runtime.spotifyPlaying = false;
@@ -1716,6 +2096,10 @@ function renderRoundPlaying(slip, drawer, pinBadgeText) {
     } catch (err) {
       showToast(err.message || "Could not pause Spotify.", "error");
     }
+  });
+
+  document.getElementById("btn-instant-add-playlist")?.addEventListener("click", () => {
+    addSlipImmediatelyToPlaylist(slip);
   });
 
   wireVotingListeners();
@@ -1771,7 +2155,7 @@ function renderVotingAreaHtml(slip) {
       return `
         <div style="text-align: center; padding: 20px 8px;">
           <div class="handoff-avatar" style="background-color: ${esc(voter.color)}">${esc(getInitials(voter.name))}</div>
-          <h3>Pass to ${esc(voter.name)} to vote</h3>
+          <h3>${esc(voter.name)}'s turn to vote</h3>
           <p class="small-note" style="margin: 6px auto 16px;">Voter ${state.secretVoterIndex + 1} of ${state.players.length}</p>
           <button type="button" class="btn-secondary" id="btn-open-secret-vote">I'm ${esc(voter.name)}, show choices</button>
         </div>
@@ -1867,7 +2251,7 @@ function renderRoundReveal(slip) {
   const owner = getPlayerById(state, slip.playerId);
   const board = getSortedLeaderboard(state);
   const hasMoreRounds = state.roundIndex + 1 < state.potOrder.length;
-  const nextDrawer = state.players[(state.drawerIndex + 1) % Math.max(1, state.players.length)];
+  const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
 
   dom.main.innerHTML = `
     <section class="workspace-grid">
@@ -1893,6 +2277,17 @@ function renderRoundReveal(slip) {
             </span>
           </div>
         </article>
+
+        ${
+          runtime.spotifyConnected
+            ? `<div style="margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+                <span class="small-note">${isInPlaylist ? `Saved in ${esc(state.activePlaylistName || "Spotify playlist")}` : "Want to keep this track?"}</span>
+                <button type="button" class="btn-secondary" id="btn-reveal-add-playlist" style="min-height: 36px; padding: 0 14px;" ${runtime.addingSlipToPlaylist || isInPlaylist ? "disabled" : ""}>
+                  ${isInPlaylist ? "In playlist" : runtime.addingSlipToPlaylist ? "Adding..." : "+ Add to playlist"}
+                </button>
+              </div>`
+            : ""
+        }
 
         ${
           latest?.sneakyAwarded
@@ -1962,7 +2357,7 @@ function renderRoundReveal(slip) {
           <button type="button" class="btn-primary btn-block" id="btn-next-round">
             ${
               hasMoreRounds
-                ? `Pass the pot to ${esc(nextDrawer?.name || "next player")}`
+                ? `Play next song (Round ${state.roundIndex + 2} of ${state.potOrder.length})`
                 : "See final podium"
             }
           </button>
@@ -1971,9 +2366,21 @@ function renderRoundReveal(slip) {
     </section>
   `;
 
+  document.getElementById("btn-reveal-add-playlist")?.addEventListener("click", () => {
+    addSlipImmediatelyToPlaylist(slip);
+  });
+
   document.getElementById("btn-next-round").addEventListener("click", () => {
-    advanceToNextRound(state);
-    persistAndRender();
+    stopPreviewAudio();
+    const hasNext = advanceToNextRound(state);
+    if (hasNext) {
+      playPaperDraw();
+      persistAndRender({ clearVotes: true });
+      const nextSlip = getCurrentSlip(state);
+      autoPlayAndTrackSlip(nextSlip);
+    } else {
+      persistAndRender();
+    }
   });
 }
 
@@ -1982,6 +2389,7 @@ function renderRoundReveal(slip) {
    ========================================================================== */
 
 function renderFinished() {
+  stopPreviewAudio();
   const board = getSortedLeaderboard(state);
   const winner = board[0];
   const awards = computeClubAwards(state);
@@ -1995,8 +2403,8 @@ function renderFinished() {
   dom.main.innerHTML = `
     <section>
       <div style="text-align: center; max-width: 680px; margin: 0 auto 28px;">
-        <h1>${esc(winner ? `${winner.name} wins tonight's pot` : "Pot empty!")}</h1>
-        <p style="margin: 0 auto;">All ${state.roundHistory.length} song slips played and unmasked. Save tonight's club pot as a Spotify playlist or jump straight into a rematch.</p>
+        <h1>${esc(winner ? `${winner.name} wins Guilty Tracker` : "Pot empty!")}</h1>
+        <p style="margin: 0 auto;">All ${state.roundHistory.length} song slips played and unmasked. Save tonight's songs to a Spotify playlist or jump straight into a rematch.</p>
       </div>
 
       <div class="podium-grid">
@@ -2070,12 +2478,20 @@ function renderFinished() {
 
         <aside class="surface-panel" style="display: flex; flex-direction: column; gap: 14px;">
           <h2>Keep tonight's playlist</h2>
-          <p class="small-note">Turn every track pulled from tonight's pot into a real Spotify playlist for the club.</p>
+          <p class="small-note">Save every track from tonight into a new or existing Spotify playlist.</p>
+
+          ${runtime.spotifyConnected ? renderPlaylistSelectorHtml("final-playlist-select") : ""}
 
           ${
             runtime.spotifyConnected
               ? `<button type="button" class="btn-primary btn-block" id="btn-final-export-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
-                  ${runtime.playlistBusy ? "Creating Spotify playlist..." : "Save as Spotify playlist"}
+                  ${
+                    runtime.playlistBusy
+                      ? "Adding to Spotify..."
+                      : state.activePlaylistId
+                        ? `Sync all songs to "${esc(state.activePlaylistName)}"`
+                        : "Save as Spotify playlist"
+                  }
                 </button>`
               : `<button type="button" class="btn-primary btn-block" id="btn-final-connect-spotify">
                   Connect Spotify &amp; save playlist
@@ -2083,8 +2499,8 @@ function renderFinished() {
           }
 
           ${
-            state.lastPlaylistUrl
-              ? `<a class="btn-secondary btn-block" href="${esc(state.lastPlaylistUrl)}" target="_blank" rel="noopener">Open saved Spotify playlist</a>`
+            state.lastPlaylistUrl || state.activePlaylistUrl
+              ? `<a class="btn-secondary btn-block" href="${esc(state.activePlaylistUrl || state.lastPlaylistUrl)}" target="_blank" rel="noopener">Open Spotify playlist</a>`
               : ""
           }
 
@@ -2097,6 +2513,10 @@ function renderFinished() {
       </div>
     </section>
   `;
+
+  if (runtime.spotifyConnected) {
+    wirePlaylistSelector(dom.main, "final-playlist-select");
+  }
 
   document.getElementById("btn-final-export-playlist")?.addEventListener("click", handleCreatePlaylist);
   document.getElementById("btn-final-connect-spotify")?.addEventListener("click", openSpotifyModal);
@@ -2124,18 +2544,18 @@ function renderFinished() {
 }
 
 /* ==========================================================================
-   Kahoot Phone Client View (Joined via Game PIN or QR Code)
+   Kahoot Phone Client View (Auto-Reconnecting + Refresh-Safe)
    ========================================================================== */
 
-async function connectAsPhonePlayer(pin, name) {
+async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
   const cleanPin = normalizePin(pin);
   const cleanName = String(name || "").trim().slice(0, 28);
   if (!cleanPin) {
-    showToast("Enter the 6-digit Game PIN.", "error");
+    if (!silent) showToast("Enter the 6-digit Game PIN.", "error");
     return;
   }
   if (!cleanName) {
-    showToast("Enter your name.", "error");
+    if (!silent) showToast("Enter your name.", "error");
     return;
   }
 
@@ -2150,9 +2570,22 @@ async function connectAsPhonePlayer(pin, name) {
     onStateUpdate: (roomView) => {
       runtime.phoneRoomView = roomView;
       runtime.phoneDisconnected = false;
-      if (roomView.phase === "collect" && Array.isArray(roomView.mySlips) && roomView.mySlips.length === 0 && runtime.phoneDraftSlips.length > 0 && roomView.submissionCounts && !roomView.submissionCounts[runtime.phonePlayerId]) {
+      if (
+        roomView.phase === "collect" &&
+        Array.isArray(roomView.mySlips) &&
+        roomView.mySlips.length === 0 &&
+        runtime.phoneDraftSlips.length > 0 &&
+        roomView.submissionCounts &&
+        !roomView.submissionCounts[runtime.phonePlayerId]
+      ) {
         runtime.phoneDraftSlips = [];
       }
+      savePhoneSession({
+        pin: cleanPin,
+        playerId: runtime.phonePlayerId,
+        playerName: runtime.phonePlayerName,
+        draftSlips: runtime.phoneDraftSlips,
+      });
       render();
     },
     onDisconnect: () => {
@@ -2177,14 +2610,33 @@ async function connectAsPhonePlayer(pin, name) {
     runtime.phonePlayerId = res.player.id;
     runtime.phonePlayerName = res.player.name;
     runtime.phoneRoomView = res.room;
-    runtime.phoneDraftSlips = Array.isArray(res.room?.mySlips) ? [...res.room.mySlips] : [];
-    sessionStorage.setItem("songpot_phone_pid", res.player.id);
-    sessionStorage.setItem("songpot_phone_name", res.player.name);
+    if (Array.isArray(res.room?.mySlips) && res.room.mySlips.length > 0) {
+      runtime.phoneDraftSlips = [...res.room.mySlips];
+    }
+    savePhoneSession({
+      pin: cleanPin,
+      playerId: res.player.id,
+      playerName: res.player.name,
+      draftSlips: runtime.phoneDraftSlips,
+    });
+    sessionStorage.setItem("guilty_tracker_tab_role", "player");
     dom.btnOpenSpotify.classList.add("hidden");
-    showToast(`Joined room ${formatPinDisplay(cleanPin)}!`, "success");
+    if (!silent) {
+      showToast(`Joined room ${formatPinDisplay(cleanPin)}!`, "success");
+    }
   } catch (err) {
     client.close();
-    showToast(err.message || "Could not join room.", "error");
+    if (silent) {
+      // Room no longer exists after a stale refresh: return cleanly to Join screen
+      clearPhoneSession();
+      runtime.isPhoneClient = false;
+      runtime.phoneRoomView = null;
+      runtime.lobbyView = "join";
+      dom.btnOpenSpotify.classList.remove("hidden");
+      showToast("Previous room ended. Enter a new Game PIN to join.", "error");
+    } else {
+      showToast(err.message || "Could not join room.", "error");
+    }
   } finally {
     runtime.phoneJoining = false;
     render();
@@ -2196,6 +2648,7 @@ function leavePhoneRoom() {
     runtime.phoneClient.close();
     runtime.phoneClient = null;
   }
+  clearPhoneSession();
   runtime.isPhoneClient = false;
   runtime.phoneRoomView = null;
   runtime.phoneDisconnected = false;
@@ -2211,7 +2664,6 @@ function leavePhoneRoom() {
 }
 
 function renderPhoneClient() {
-  // Step 1: Opened from QR code (?pin=482917) -> quick Name confirmation
   if (!runtime.phoneRoomView) {
     dom.main.innerHTML = `
       <section class="handoff-stage">
@@ -2219,8 +2671,8 @@ function renderPhoneClient() {
           <div class="pin-label">Joining Game PIN</div>
           <div class="pin-digits">${esc(formatPinDisplay(runtime.phoneRoomPin))}</div>
         </div>
-        <h1>What's your name?</h1>
-        <p>Join the room to secretly drop your songs into the pot and vote from your phone.</p>
+        <h1>${runtime.phoneJoining ? "Reconnecting..." : "What's your name?"}</h1>
+        <p>Join Guilty Tracker to secretly drop your songs into the pot and vote from your phone.</p>
         <form id="phone-join-form" style="display: flex; flex-direction: column; gap: 12px; max-width: 340px; margin: 0 auto;">
           <input type="text" id="phone-name-input" class="text-input" placeholder="Your name" maxlength="28" value="${esc(runtime.phonePlayerName)}" required autocomplete="off" />
           <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>
@@ -2248,7 +2700,6 @@ function renderPhoneClient() {
       </div>`
     : "";
 
-  // Phone: Collect slips phase
   if (room.phase === "lobby" || room.phase === "collect") {
     const needed = room.songsPerPlayer || 2;
     const mySlips = runtime.phoneDraftSlips;
@@ -2300,6 +2751,12 @@ function renderPhoneClient() {
 
     const syncDraft = async () => {
       try {
+        savePhoneSession({
+          pin: runtime.phoneRoomPin,
+          playerId: runtime.phonePlayerId,
+          playerName: runtime.phonePlayerName,
+          draftSlips: runtime.phoneDraftSlips,
+        });
         await runtime.phoneClient.submitSlips(runtime.phoneDraftSlips);
         playSlipDrop();
         renderPhoneClient();
@@ -2349,21 +2806,8 @@ function renderPhoneClient() {
     return;
   }
 
-  // Phone: Round playing / voting
   const round = room.currentRound;
   if (room.phase === "round" && round) {
-    if (!round.slipDrawn) {
-      dom.main.innerHTML = `
-        <section class="handoff-stage">
-          ${reconnectBanner}
-          <h2>Round ${round.roundNumber} of ${round.totalRounds}</h2>
-          <p>The pot is with <strong>${esc(round.drawerName)}</strong>. Waiting for them to pull a slip...</p>
-        </section>
-      `;
-      wirePhoneReconnect();
-      return;
-    }
-
     if (round.revealed) {
       let verdict = `It was ${round.ownerName}.`;
       if (round.isMySong) {
@@ -2434,7 +2878,7 @@ function renderPhoneClient() {
     <section class="handoff-stage">
       ${reconnectBanner}
       <h2>${room.phase === "finished" ? "Game complete!" : "Pot shuffled & ready"}</h2>
-      <p>${room.phase === "finished" ? `Check the host screen for the final podium! Your final score: ${room.scores?.[runtime.phonePlayerId] || 0}.` : "Watch the host screen as the first slip gets pulled."}</p>
+      <p>${room.phase === "finished" ? `Check the host screen for the final podium! Your final score: ${room.scores?.[runtime.phonePlayerId] || 0}.` : "Watch the host screen as Round 1 starts playing."}</p>
     </section>
   `;
   wirePhoneReconnect();

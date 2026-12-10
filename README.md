@@ -1,6 +1,6 @@
-# SongPot (Guilty Pleasure)
+# Guilty Tracker
 
-A club party web app where everyone secretly drops songs into a pot, takes turns pulling a slip out to spin on Spotify, and scores points for guessing who submitted each song.
+A club music guessing web app where everyone secretly drops songs into a pot, one host controls the music with automatic playback, and everyone scores points for guessing who submitted each song.
 
 ## Quick start
 
@@ -8,19 +8,19 @@ A club party web app where everyone secretly drops songs into a pot, takes turns
 python server.py
 ```
 
-Open `http://127.0.0.1:8080` in your browser.
+Open `http://127.0.0.1:8080` in your browser, or host directly on **GitHub Pages** / **Cloudflare Pages** / **Netlify** for zero-server play from anywhere.
 
-## How it works
+## Features
 
-1. **Club setup**: Choose **Pass the pot** (single device passed around with privacy screens) or **Phone room** (everyone scans a QR code on the club Wi-Fi to submit songs and vote from their own phone).
-2. **Fill the pot**: Each player secretly drops 1 to 4 song slips via song search, pasted Spotify links, or manual song + artist entry.
-3. **Play & guess**: The pot rotates around the table. Pull a slip, play it on Spotify (via Spotify Connect speaker playback, Spotify Embed, Hitster-style QR code, or Spotify app link), and lock in everyone's guesses.
-4. **Reveal & standings**: Unmask who put the track in the pot, award `+1` point for correct guesses (plus an optional `+1` sneaky bonus if nobody guesses the owner), and export tonight's shuffled pot as a Spotify playlist.
+- **Kahoot-style 6-digit Game PIN & QR code**: Players join from their phones via PIN or QR code, drop secret songs, and vote live.
+- **1 Host DJ controls**: No passing the pot between turns. Each song starts playing automatically (via Spotify Connect or instant audio preview) as soon as its round starts.
+- **Instant Spotify playlist sync**: Pick an existing Spotify playlist or create a new one, auto-add every song as it plays, or add any song with one click.
+- **Refresh-safe sessions**: Built-in confirmation prompt before accidentally reloading or leaving mid-game, plus automatic session & same-PIN room recovery if a refresh does happen.
 
 ## Optional Spotify Connect & Playlist Setup
 
 1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and click **Create app** (select **Web API**).
-2. Add this exact Redirect URI:
+2. Add your exact Redirect URI:
    - Locally: `http://127.0.0.1:8080/callback.html`
    - On GitHub Pages: `https://<your-username>.github.io/<repo-name>/callback.html`
-3. Click **Connect Spotify** in SongPot and paste your **Client ID**.
+3. Click **Connect Spotify** in Guilty Tracker and paste your **Client ID**.

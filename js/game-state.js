@@ -52,16 +52,19 @@ export function createInitialState() {
     collectPlayerIndex: 0,
     collectPrivacyOpen: false,
     roundIndex: 0,
-    drawerIndex: 0,       // Cycles around players as the pot passes around the circle
     roundSubPhase: "draw", // draw | playing | reveal
     secretVoterIndex: 0,
     secretVoterOpen: false,
     currentVotes: {},     // { voterId: guessedPlayerId }
-    activeTableVoterId: null,
     roundHistory: [],     // Completed rounds with votes & point deltas
     scores: {},           // { playerId: number }
     roomCode: null,
     lastPlaylistUrl: null,
+    activePlaylistId: "",
+    activePlaylistName: "",
+    activePlaylistUrl: "",
+    autoAddToPlaylist: true,
+    addedToPlaylistSlipIds: [],
   };
 }
 
@@ -163,9 +166,9 @@ export function finalizeAndShufflePot(state) {
   }
   state.potOrder = shuffleArray(state.slips.map((s) => s.id));
   state.roundIndex = 0;
-  state.drawerIndex = 0;
   state.roundHistory = [];
   state.currentVotes = {};
+  state.addedToPlaylistSlipIds = [];
   state.scores = {};
   for (const p of state.players) {
     state.scores[p.id] = 0;
@@ -177,23 +180,16 @@ export function finalizeAndShufflePot(state) {
 export function beginRoundLoop(state) {
   state.phase = "round";
   state.roundIndex = 0;
-  state.drawerIndex = 0;
-  state.roundSubPhase = "draw";
+  state.roundSubPhase = "playing";
   state.currentVotes = {};
   state.secretVoterIndex = 0;
   state.secretVoterOpen = false;
-  state.activeTableVoterId = state.players[0]?.id || null;
 }
 
 export function getCurrentSlip(state) {
   const slipId = state.potOrder[state.roundIndex];
   if (!slipId) return null;
   return state.slips.find((s) => s.id === slipId) || null;
-}
-
-export function getCurrentDrawer(state) {
-  if (state.players.length === 0) return null;
-  return state.players[state.drawerIndex % state.players.length];
 }
 
 export function drawCurrentSlip(state) {
@@ -203,8 +199,16 @@ export function drawCurrentSlip(state) {
   state.currentVotes = {};
   state.secretVoterIndex = 0;
   state.secretVoterOpen = false;
-  state.activeTableVoterId = state.players[0]?.id || null;
   return slip;
+}
+
+export function markSlipAddedToPlaylist(state, slipId) {
+  if (!Array.isArray(state.addedToPlaylistSlipIds)) {
+    state.addedToPlaylistSlipIds = [];
+  }
+  if (!state.addedToPlaylistSlipIds.includes(slipId)) {
+    state.addedToPlaylistSlipIds.push(slipId);
+  }
 }
 
 export function castVote(state, voterId, guessedPlayerId) {
@@ -253,7 +257,6 @@ export function revealCurrentRound(state) {
 
   const record = {
     roundNumber: state.roundIndex + 1,
-    drawerId: getCurrentDrawer(state)?.id || null,
     slipId: slip.id,
     ownerId,
     title: slip.title,
@@ -279,12 +282,10 @@ export function advanceToNextRound(state) {
     return false;
   }
   state.roundIndex += 1;
-  state.drawerIndex = (state.drawerIndex + 1) % Math.max(1, state.players.length);
-  state.roundSubPhase = "draw";
+  state.roundSubPhase = "playing";
   state.currentVotes = {};
   state.secretVoterIndex = 0;
   state.secretVoterOpen = false;
-  state.activeTableVoterId = state.players[0]?.id || null;
   return true;
 }
 
@@ -368,11 +369,11 @@ export function resetForRematch(state) {
   state.collectPlayerIndex = 0;
   state.collectPrivacyOpen = false;
   state.roundIndex = 0;
-  state.drawerIndex = 0;
-  state.roundSubPhase = "draw";
+  state.roundSubPhase = "playing";
   state.currentVotes = {};
   state.roundHistory = [];
   state.lastPlaylistUrl = null;
+  state.addedToPlaylistSlipIds = [];
   state.scores = {};
   for (const p of state.players) {
     state.scores[p.id] = 0;

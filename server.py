@@ -220,12 +220,16 @@ class SongPotHandler(SimpleHTTPRequestHandler):
         path = parsed.path
         body = self.read_json_body()
 
-        # Create a new Club Room
+        # Create or resume a Club Room
         if path == "/api/rooms":
             with ROOMS_LOCK:
                 cleanup_old_rooms()
                 requested = str(body.get("code", "")).strip().upper()
-                code = requested if (requested and len(requested) <= 8 and requested not in ROOMS) else generate_room_code()
+                if requested and requested in ROOMS:
+                    ROOMS[requested]["updatedAt"] = time.time()
+                    self.send_json(200, ROOMS[requested])
+                    return
+                code = requested if (requested and len(requested) <= 8) else generate_room_code()
                 now = time.time()
                 room = {
                     "code": code,
@@ -394,10 +398,10 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", PORT), handler)
     lan_ip = get_lan_ip()
     print("============================================================")
-    print(f" SongPot Club Server running!")
+    print(f" Guilty Tracker Server running!")
     print(f" Host (Spotify OAuth): http://127.0.0.1:{PORT}")
     print(f" Club Wi-Fi (Phones):  http://{lan_ip}:{PORT}")
-    print(f" Spotify Redirect URI: http://127.0.0.1:{PORT}/callback")
+    print(f" Spotify Redirect URI: http://127.0.0.1:{PORT}/callback.html")
     print("============================================================")
     try:
         server.serve_forever()

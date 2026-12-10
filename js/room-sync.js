@@ -69,13 +69,14 @@ export class KahootRoomHost {
     this.buildPlayerView = buildPlayerView;
   }
 
-  async open(initialState) {
+  async open(initialState, { preferredPin = "" } = {}) {
     this.close();
+    const cleanPreferred = normalizePin(preferredPin);
 
     // 1) Try PeerJS (works across internet, 4G/5G, GitHub Pages, and localhost)
     if (typeof window.Peer === "function") {
       try {
-        const pin = await this._openPeerWithRetry();
+        const pin = await this._openPeerWithRetry(0, cleanPreferred);
         this.pin = pin;
         this.transport = "peerjs";
         this.onStatusChange?.({ transport: "peerjs", connected: true, pin });
@@ -88,7 +89,7 @@ export class KahootRoomHost {
     }
 
     // 2) Fallback: local server.py (/api/rooms)
-    const fallbackPin = generateSixDigitPin();
+    const fallbackPin = cleanPreferred || generateSixDigitPin();
     const local = await this._tryCreateLocalRoom(fallbackPin, initialState);
     if (!local) {
       throw new Error("Could not connect to the room service. Check your internet connection and try again.");
@@ -99,13 +100,13 @@ export class KahootRoomHost {
     return { pin: this.pin, transport: "local" };
   }
 
-  _openPeerWithRetry(attempt = 0) {
+  _openPeerWithRetry(attempt = 0, preferredPin = "") {
     return new Promise((resolve, reject) => {
       if (attempt >= 4) {
         reject(new Error("Could not reserve a room PIN."));
         return;
       }
-      const pin = generateSixDigitPin();
+      const pin = attempt === 0 && preferredPin ? preferredPin : generateSixDigitPin();
       const peerId = `${PEER_PREFIX}${pin}`;
       let settled = false;
 
@@ -142,7 +143,7 @@ export class KahootRoomHost {
         window.clearTimeout(timer);
         try { peer.destroy(); } catch {}
         if (err && err.type === "unavailable-id") {
-          this._openPeerWithRetry(attempt + 1).then(resolve, reject);
+          this._openPeerWithRetry(attempt + 1, "").then(resolve, reject);
         } else {
           reject(err || new Error("PeerJS error"));
         }
