@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SongPot | Club Music Guessing Game</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <header class="topbar" id="topbar">
+    <div class="topbar-inner">
+      <button type="button" class="brand" id="btn-brand-home" aria-label="SongPot home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
+            <circle cx="16" cy="14" r="10.5" stroke="currentColor" stroke-width="2" />
+            <circle cx="16" cy="14" r="3.2" fill="currentColor" />
+            <path d="M5.5 16.5C5.5 23.4 10.2 28 16 28C21.8 28 26.5 23.4 26.5 16.5H5.5Z" fill="#1ED760" />
+            <path d="M9.5 16.5L12 10.5L16 12.2L14.3 16.5" fill="#F5F1E6" />
+          </svg>
+        </span>
+        <span class="brand-name">SongPot</span>
+      </button>
+
+      <nav class="phase-nav" id="phase-nav" aria-label="Game progress">
+        <span class="phase-item" data-phase="lobby">Club setup</span>
+        <span class="phase-sep" aria-hidden="true">/</span>
+        <span class="phase-item" data-phase="collect">Fill the pot</span>
+        <span class="phase-sep" aria-hidden="true">/</span>
+        <span class="phase-item" data-phase="round">Play &amp; guess</span>
+        <span class="phase-sep" aria-hidden="true">/</span>
+        <span class="phase-item" data-phase="finished">Podium</span>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" class="spotify-trigger" id="btn-open-spotify">
+          <span class="spotify-dot" id="spotify-dot" aria-hidden="true"></span>
+          <span id="spotify-trigger-label">Connect Spotify</span>
+        </button>
+
+        <button type="button" class="icon-btn" id="btn-toggle-mute" aria-label="Toggle sound effects" title="Toggle sound effects">
+          <svg id="icon-sound-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+          </svg>
+          <svg id="icon-sound-off" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <line x1="23" y1="9" x2="17" y2="15"></line>
+            <line x1="17" y1="9" x2="23" y2="15"></line>
+          </svg>
+        </button>
+
+        <button type="button" class="text-btn hidden" id="btn-reset-game">New night</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+  <main class="app-main" id="app-main">
+    <!-- Rendered dynamically by js/app.js -->
+  </main>
+
+  <!-- Spotify Connection & Playlist Modal -->
+  <div class="modal-backdrop hidden" id="spotify-modal" role="dialog" aria-modal="true" aria-labelledby="spotify-modal-title">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h2 id="spotify-modal-title">Spotify connection</h2>
+        <button type="button" class="icon-btn" id="btn-close-spotify" aria-label="Close Spotify dialog">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="spotify-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Quick Leaderboard Drawer (during rounds) -->
+  <div class="modal-backdrop hidden" id="scoreboard-modal" role="dialog" aria-modal="true" aria-labelledby="scoreboard-modal-title">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h2 id="scoreboard-modal-title">Club standings</h2>
+        <button type="button" class="icon-btn" id="btn-close-scoreboard" aria-label="Close standings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="scoreboard-modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
