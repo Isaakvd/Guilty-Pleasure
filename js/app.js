@@ -1,5 +1,4 @@
 import {
-  MR_WHITE_THEMES,
   PLAYER_COLORS,
   addPlayer,
   addSlipToPot,
@@ -7,7 +6,7 @@ import {
   advanceToNextRound,
   assignMrWhiteRoles,
   beginRoundLoop,
-  buildDemoClubState,
+  buildDemoForVariant,
   castVote,
   clearSavedGameState,
   clearVote,
@@ -16,6 +15,7 @@ import {
   createStarterTimeline,
   ensurePlayerExtras,
   finalizeAndShufflePot,
+  finalizeMrWhiteCardGame,
   finalizeMrWhiteScoring,
   getCurrentSlip,
   getInitials,
@@ -24,8 +24,11 @@ import {
   getSlipsByPlayer,
   getSortedLeaderboard,
   getTimelineSlots,
+  isHitsterOnlyRound,
   loadSavedGameState,
   markSlipAddedToPlaylist,
+  needsSongSubmission,
+  populateRandomHitsterDeck,
   removePlayer,
   removeSlipFromPot,
   resetForRematch,
@@ -33,6 +36,7 @@ import {
   revealMrWhiteVote,
   saveGameState,
   startCollectionPhase,
+  startMrWhiteDiscussion,
   startMrWhiteVoting,
   startNextMrWhiteRound,
   uid,
@@ -136,17 +140,17 @@ const runtime = {
   // Audio preview auto-player
   previewAudioEl: null,
   previewPlayingSlipId: null,
-  // Live Blitz Timer tick interval
+  // Blitz timer ticker
   blitzInterval: null,
   blitzEndBeepedFor: null,
-  // Secret pass-around voting draft (for Hitster + Double Down before locking)
+  // Secret pass-around & phone voting drafts
   secretVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, doubleDown: false },
-  // Phone voting draft (for Hitster + Double Down)
   phoneVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, doubleDown: false, roundKey: "" },
+  phoneCardHidden: false,
   // Refresh / leave protection
   allowUnload: false,
-  // Lobby role toggle: "host" | "join"
-  lobbyView: "host",
+  // Top-level screen when in lobby: "join" (Kahoot default!) | "host_modes" | "host_setup"
+  lobbyScreen: "join",
   roomOpening: false,
   roomTransport: "",
   roomHost: null,
@@ -167,6 +171,7 @@ const dom = {
   main: document.getElementById("app-main"),
   phaseNav: document.getElementById("phase-nav"),
   btnBrandHome: document.getElementById("btn-brand-home"),
+  btnHeaderHost: document.getElementById("btn-header-host"),
   btnOpenSpotify: document.getElementById("btn-open-spotify"),
   spotifyTriggerLabel: document.getElementById("spotify-trigger-label"),
   btnToggleMute: document.getElementById("btn-toggle-mute"),
@@ -183,7 +188,7 @@ const dom = {
 };
 
 /* ==========================================================================
-   Utilities, Refresh Guard & Live Blitz Timer
+   Utilities, Refresh Guard & Blitz Timer
    ========================================================================== */
 
 function esc(str) {
@@ -237,12 +242,7 @@ function getBlitzSnapshot(timerSeconds, roundStartedAt) {
   const remaining = Math.max(0, timerSeconds - elapsed);
   const pct = Math.max(0, Math.min(100, (remaining / timerSeconds) * 100));
   const fastWindow = elapsed <= timerSeconds / 2 && remaining > 0;
-  return {
-    remainingSec: Math.ceil(remaining),
-    pct,
-    fastWindow,
-    expired: remaining <= 0,
-  };
+  return { remainingSec: Math.ceil(remaining), pct, fastWindow, expired: remaining <= 0 };
 }
 
 function renderBlitzBarHtml(timerSeconds, roundStartedAt) {
@@ -253,7 +253,7 @@ function renderBlitzBarHtml(timerSeconds, roundStartedAt) {
     ? "Time's up! Reveal when ready"
     : snap.fastWindow
       ? "Fast Finger bonus active (+1 extra pt!)"
-      : "Lock your guess before time runs out";
+      : "Lock your answer before time runs out";
 
   return `
     <div class="blitz-bar-wrap${stateClass}" data-blitz-bar>
@@ -296,14 +296,12 @@ function ensureBlitzTicker() {
         ? "Time's up! Reveal when ready"
         : snap.fastWindow
           ? "Fast Finger bonus active (+1 extra pt!)"
-          : "Lock your guess before time runs out";
+          : "Lock your answer before time runs out";
     }
 
     if (snap.expired && startedAt && runtime.blitzEndBeepedFor !== startedAt) {
       runtime.blitzEndBeepedFor = startedAt;
-      if (!runtime.isPhoneClient) {
-        playTimerEnd();
-      }
+      if (!runtime.isPhoneClient) playTimerEnd();
     }
   }, 250);
 }
@@ -333,21 +331,33 @@ function updateSpotifyButtonUi() {
 }
 
 function updateTopbarNav() {
+  const isOnKahootLanding = !runtime.isPhoneClient && state.phase === "lobby" && runtime.lobbyScreen === "join";
+  const isHostFlow = !runtime.isPhoneClient && !isOnKahootLanding;
+
+  // Tucked-away Host button in header on the Kahoot Join screen; hidden once hosting or playing!
+  dom.btnHeaderHost.classList.toggle("hidden", !isOnKahootLanding);
+  // Spotify button only shown when hosting (never clutters Kahoot Join or phone player views!)
+  dom.btnOpenSpotify.classList.toggle("hidden", !isHostFlow);
+
+  // Phase breadcrumb only on active host flow
+  dom.phaseNav.classList.toggle("hidden", !isHostFlow);
+
+  if (runtime.isPhoneClient && runtime.phoneRoomView) {
+    dom.btnResetGame.textContent = window.innerWidth <= 600 ? "Leave" : "Leave room";
+    dom.btnResetGame.classList.remove("hidden");
+  } else if (isHostFlow && state.phase === "lobby") {
+    dom.btnResetGame.textContent = window.innerWidth <= 600 ? "Join PIN" : "Join with PIN";
+    dom.btnResetGame.classList.remove("hidden");
+  } else if (isHostFlow && state.phase !== "lobby") {
+    dom.btnResetGame.textContent = "New night";
+    dom.btnResetGame.classList.remove("hidden");
+  } else {
+    dom.btnResetGame.classList.add("hidden");
+  }
+
   const phaseOrder = ["lobby", "collect", "round", "finished"];
   const mappedPhase = state.phase === "pot_ready" ? "collect" : state.phase;
   const activeIdx = phaseOrder.indexOf(mappedPhase);
-
-  const inPlayerJoinMode = runtime.isPhoneClient || (state.phase === "lobby" && runtime.lobbyView === "join");
-  dom.phaseNav.classList.toggle("hidden", inPlayerJoinMode);
-
-  if (runtime.isPhoneClient && runtime.phoneRoomView) {
-    dom.btnResetGame.textContent = "Leave room";
-    dom.btnResetGame.classList.remove("hidden");
-  } else {
-    dom.btnResetGame.textContent = "New night";
-    dom.btnResetGame.classList.toggle("hidden", runtime.isPhoneClient || state.phase === "lobby");
-  }
-
   dom.phaseNav.querySelectorAll(".phase-item").forEach((item) => {
     const idx = phaseOrder.indexOf(item.dataset.phase);
     item.classList.toggle("is-active", idx === activeIdx);
@@ -356,7 +366,7 @@ function updateTopbarNav() {
 }
 
 /* ==========================================================================
-   Initialization (with Automatic Session Recovery)
+   Initialization
    ========================================================================== */
 
 async function init() {
@@ -371,7 +381,6 @@ async function init() {
   if (urlPin) {
     runtime.isPhoneClient = true;
     runtime.phoneRoomPin = urlPin;
-    dom.btnOpenSpotify.classList.add("hidden");
     if (savedPhone && savedPhone.pin === urlPin && savedPhone.playerName) {
       runtime.phonePlayerId = savedPhone.playerId || "";
       runtime.phonePlayerName = savedPhone.playerName;
@@ -380,9 +389,7 @@ async function init() {
       await connectAsPhonePlayer(urlPin, savedPhone.playerName, { silent: true });
       return;
     }
-    if (savedPhone?.playerName) {
-      runtime.phonePlayerName = savedPhone.playerName;
-    }
+    if (savedPhone?.playerName) runtime.phonePlayerName = savedPhone.playerName;
     render();
     return;
   }
@@ -393,7 +400,6 @@ async function init() {
     runtime.phonePlayerId = savedPhone.playerId || "";
     runtime.phonePlayerName = savedPhone.playerName;
     runtime.phoneDraftSlips = Array.isArray(savedPhone.draftSlips) ? savedPhone.draftSlips : [];
-    dom.btnOpenSpotify.classList.add("hidden");
     render();
     await connectAsPhonePlayer(savedPhone.pin, savedPhone.playerName, { silent: true });
     return;
@@ -403,19 +409,23 @@ async function init() {
 
   const cb = await handleSpotifyCallbackIfPresent();
   if (cb.handled) {
-    if (cb.ok) {
-      showToast("Connected to Spotify.", "success");
-    } else {
-      showToast(cb.error || "Spotify sign-in failed.", "error");
-    }
+    runtime.lobbyScreen = "host_modes";
+    if (cb.ok) showToast("Connected to Spotify.", "success");
+    else showToast(cb.error || "Spotify sign-in failed.", "error");
   }
 
   await refreshSpotifyConnection();
 
-  if (state.mode === "room" && state.roomCode && state.phase !== "lobby" && state.phase !== "finished") {
-    render();
-    await openKahootHostRoom({ preferredPin: state.roomCode, keepPhase: true });
-    return;
+  // If host reloaded mid-game, stay in host flow and auto-restore Live Lobby PIN
+  if (state.phase !== "lobby") {
+    runtime.lobbyScreen = "host_setup";
+    if (state.mode === "room" && state.roomCode && state.phase !== "finished") {
+      render();
+      await openKahootHostRoom({ preferredPin: state.roomCode, keepPhase: true });
+      return;
+    }
+  } else if (sessionStorage.getItem("guilty_tracker_tab_role") === "host") {
+    runtime.lobbyScreen = "host_modes";
   }
 
   render();
@@ -483,6 +493,7 @@ async function autoPlayAndTrackSlip(slip) {
     runtime.spotifyConnected &&
     state.activePlaylistId &&
     state.autoAddToPlaylist &&
+    slip.id &&
     !(state.addedToPlaylistSlipIds || []).includes(slip.id)
   ) {
     addSlipImmediatelyToPlaylist(slip, { silent: true }).catch(() => {});
@@ -507,7 +518,7 @@ async function autoPlayAndTrackSlip(slip) {
         return;
       }
     } catch {
-      // Fall through cleanly to instant preview playback
+      // Fall through to instant audio preview
     }
   }
 
@@ -526,24 +537,22 @@ async function autoPlayAndTrackSlip(slip) {
         render();
       }
     } catch {
-      // Ignore offline fallback
+      // Offline fallback
     }
   }
 
   if (previewUrl) {
-    startPreviewAudio(slip.id, previewUrl);
+    startPreviewAudio(slip.id || slip.title, previewUrl);
   }
 }
 
-function startPreviewAudio(slipId, url) {
+function startPreviewAudio(slipKey, url) {
   stopPreviewAudio();
   const existingEl = document.getElementById("stage-preview-audio");
   const audio = existingEl || new Audio(url);
-  if (existingEl && existingEl.src !== url) {
-    existingEl.src = url;
-  }
+  if (existingEl && existingEl.src !== url) existingEl.src = url;
   runtime.previewAudioEl = audio;
-  runtime.previewPlayingSlipId = slipId;
+  runtime.previewPlayingSlipId = slipKey;
   audio.play().catch(() => {});
 }
 
@@ -562,7 +571,7 @@ async function addSlipImmediatelyToPlaylist(slip, { silent = false } = {}) {
       const dateLabel = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" });
       const created = await createEmptySpotifyPlaylist({
         name: `Guilty Tracker (${dateLabel})`,
-        description: `Tracks from tonight's Guilty Tracker game with ${state.players.map((p) => p.name).join(", ")}.`,
+        description: "Tracks played during Guilty Tracker.",
         isPublic: false,
       });
       state.activePlaylistId = created.id;
@@ -578,13 +587,11 @@ async function addSlipImmediatelyToPlaylist(slip, { silent = false } = {}) {
     if (resolved?.spotifyUrl) slip.spotifyUrl = resolved.spotifyUrl;
     if (!slip.artwork && resolved?.artwork) slip.artwork = resolved.artwork;
 
-    markSlipAddedToPlaylist(state, slip.id);
+    if (slip.id) markSlipAddedToPlaylist(state, slip.id);
     saveGameState(state);
     showToast(`Added "${slip.title}" to ${state.activePlaylistName || "Spotify playlist"}.`, "success");
   } catch (err) {
-    if (!silent) {
-      showToast(err.message || "Could not add song to Spotify playlist.", "error");
-    }
+    if (!silent) showToast(err.message || "Could not add song to Spotify playlist.", "error");
   } finally {
     runtime.addingSlipToPlaylist = false;
     render();
@@ -592,8 +599,14 @@ async function addSlipImmediatelyToPlaylist(slip, { silent = false } = {}) {
 }
 
 /* ==========================================================================
-   Topbar & Modal Global Listeners
+   Topbar & Modal Listeners
    ========================================================================== */
+
+dom.btnHeaderHost.addEventListener("click", () => {
+  sessionStorage.setItem("guilty_tracker_tab_role", "host");
+  runtime.lobbyScreen = "host_modes";
+  render();
+});
 
 dom.btnBrandHome.addEventListener("click", () => {
   if (runtime.isPhoneClient) {
@@ -603,34 +616,40 @@ dom.btnBrandHome.addEventListener("click", () => {
     return;
   }
   if (state.phase === "lobby") {
-    runtime.lobbyView = "host";
+    runtime.lobbyScreen = "join";
+    sessionStorage.removeItem("guilty_tracker_tab_role");
     render();
     return;
   }
-  if (window.confirm("Are you sure you want to leave the current game and return to setup?")) {
+  if (window.confirm("Are you sure you want to leave the current game and choose another mode?")) {
     stopPreviewAudio();
     closeHostRoom();
     resetForRematch(state);
     state.roomCode = null;
+    runtime.lobbyScreen = "host_modes";
     persistAndRender();
   }
 });
 
 dom.btnResetGame.addEventListener("click", () => {
   if (runtime.isPhoneClient) {
-    if (window.confirm("Are you sure you want to leave this room?")) {
-      leavePhoneRoom();
-    }
+    if (window.confirm("Are you sure you want to leave this room?")) leavePhoneRoom();
     return;
   }
-  if (window.confirm("Are you sure you want to end this game and start a brand new night?")) {
+  if (state.phase === "lobby") {
+    runtime.lobbyScreen = "join";
+    sessionStorage.removeItem("guilty_tracker_tab_role");
+    render();
+    return;
+  }
+  if (window.confirm("Are you sure you want to end this game and pick a new mode?")) {
     stopPreviewAudio();
     closeHostRoom();
     clearSavedGameState();
     state = createInitialState();
-    runtime.lobbyView = "host";
+    runtime.lobbyScreen = "host_modes";
     render();
-    showToast("Ready for a fresh Guilty Tracker night.");
+    showToast("Pick a mode for your next game.");
   }
 });
 
@@ -650,7 +669,10 @@ dom.scoreboardModal.addEventListener("click", (e) => {
   if (e.target === dom.scoreboardModal) closeScoreboardModal();
 });
 
-window.addEventListener("resize", updateSpotifyButtonUi);
+window.addEventListener("resize", () => {
+  updateSpotifyButtonUi();
+  updateTopbarNav();
+});
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
@@ -751,10 +773,9 @@ function renderSpotifyModalBody() {
       <div class="notice-banner is-success">
         Signed in as <strong>${esc(runtime.spotifyProfile.display_name || runtime.spotifyProfile.id)}</strong> (${esc(runtime.spotifyProfile.product || "Spotify")}).
       </div>
-
       <div class="section-block">
         <h3>Playback speaker (Spotify Connect)</h3>
-        <p class="small-note">Songs play automatically on your chosen Spotify speaker the moment you start a round.</p>
+        <p class="small-note">Songs play automatically on your chosen Spotify speaker the moment a round starts.</p>
         <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 10px;">
           ${devicesHtml}
           <div style="display: flex; gap: 10px; flex-wrap: wrap;">
@@ -763,7 +784,6 @@ function renderSpotifyModalBody() {
           </div>
         </div>
       </div>
-
       <div class="section-block">
         <h3>Live Spotify playlist</h3>
         <p class="small-note" style="margin-bottom: 10px;">Pick an existing playlist or create a new one so songs can be added immediately.</p>
@@ -775,7 +795,6 @@ function renderSpotifyModalBody() {
           </span>
           <input type="checkbox" class="switch-input" id="modal-toggle-autoadd" ${state.autoAddToPlaylist ? "checked" : ""} />
         </label>
-
         ${
           state.slips.length > 0
             ? `<div style="margin-top: 14px;">
@@ -798,18 +817,12 @@ function renderSpotifyModalBody() {
       runtime.selectedDeviceId = e.target.value;
       render();
     });
-
     dom.spotifyModalBody.querySelector("#btn-refresh-devices")?.addEventListener("click", async () => {
       await Promise.all([refreshSpotifyDevices(), refreshSpotifyPlaylists()]);
       renderSpotifyModalBody();
       render();
-      showToast(
-        runtime.spotifyDevices.length
-          ? `Found ${runtime.spotifyDevices.length} Spotify device(s).`
-          : "No active Spotify devices found. Open the Spotify app first."
-      );
+      showToast(runtime.spotifyDevices.length ? `Found ${runtime.spotifyDevices.length} Spotify device(s).` : "No active Spotify devices found.");
     });
-
     dom.spotifyModalBody.querySelector("#btn-disconnect-spotify")?.addEventListener("click", () => {
       clearSpotifySession();
       runtime.spotifyConnected = false;
@@ -821,37 +834,19 @@ function renderSpotifyModalBody() {
       render();
       showToast("Disconnected from Spotify.");
     });
-
     wirePlaylistSelector(dom.spotifyModalBody, "modal-playlist-select");
-
     dom.spotifyModalBody.querySelector("#modal-toggle-autoadd")?.addEventListener("change", (e) => {
       state.autoAddToPlaylist = e.target.checked;
       saveGameState(state);
       render();
     });
-
     dom.spotifyModalBody.querySelector("#btn-modal-export-playlist")?.addEventListener("click", handleCreatePlaylist);
     return;
   }
 
   dom.spotifyModalBody.innerHTML = `
-    ${
-      onFile
-        ? `<div class="notice-banner">
-            You opened Guilty Tracker directly from a file folder. Start <strong>python server.py</strong> and open <strong>http://127.0.0.1:8080</strong> (or your Vercel URL) to sign in with Spotify.
-          </div>`
-        : ""
-    }
-    ${
-      onLocalhost
-        ? `<div class="notice-banner">
-            Spotify requires <strong>127.0.0.1</strong> instead of <strong>localhost</strong> for local sign-in.
-            <div style="margin-top: 8px;">
-              <a href="${esc(getLoopbackUrl())}" class="btn-secondary">Switch to 127.0.0.1 now</a>
-            </div>
-          </div>`
-        : ""
-    }
+    ${onFile ? `<div class="notice-banner">Start <strong>python server.py</strong> and open <strong>http://127.0.0.1:8080</strong> (or your Vercel URL) to sign in with Spotify.</div>` : ""}
+    ${onLocalhost ? `<div class="notice-banner">Spotify requires <strong>127.0.0.1</strong> instead of <strong>localhost</strong>. <div style="margin-top: 8px;"><a href="${esc(getLoopbackUrl())}" class="btn-secondary">Switch to 127.0.0.1 now</a></div></div>` : ""}
     <p>Sign in with your Spotify account to auto-play tracks on your club speaker, search Spotify directly, and add songs straight to your playlists.</p>
 
     <div style="margin-top: 18px;">
@@ -860,17 +855,15 @@ function renderSpotifyModalBody() {
       </button>
     </div>
 
-    <p class="small-note" style="margin-top: 12px;">Players joining by Game PIN do not need to sign in to Spotify.</p>
+    <p class="small-note" style="margin-top: 12px;">Players joining by Game PIN never need to sign in to Spotify.</p>
 
     <details style="margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);">
       <summary class="small-note" style="cursor: pointer; font-weight: 600; color: var(--text);">App settings (Redirect URI &amp; custom Client ID)</summary>
       <div style="margin-top: 12px; display: flex; flex-direction: column; gap: 12px;">
-        <p class="small-note">Make sure this Redirect URI is saved in your Spotify Developer app:</p>
         <div class="code-copy-box">
-          <span id="redirect-uri-text">${esc(redirectUri)}</span>
+          <span>${esc(redirectUri)}</span>
           <button type="button" class="btn-secondary" id="btn-copy-redirect" style="min-height: 34px; padding: 0 12px;">Copy</button>
         </div>
-
         <form id="spotify-login-form" style="display: flex; flex-direction: column; gap: 10px;">
           <div class="field">
             <label for="spotify-client-id">Custom Spotify Client ID (optional override)</label>
@@ -928,7 +921,7 @@ async function handleCreatePlaylist() {
     : state.slips;
 
   if (slipsInOrder.length === 0) {
-    showToast("Add songs to the pot first.", "error");
+    showToast("Add songs first.", "error");
     return;
   }
 
@@ -950,7 +943,7 @@ async function handleCreatePlaylist() {
     const dateLabel = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" });
     const res = await createSpotifyPlaylistFromSlips(toAdd, {
       name: state.activePlaylistName || `Guilty Tracker (${dateLabel})`,
-      description: `Shuffled tracks from Guilty Tracker with ${state.players.map((p) => p.name).join(", ")}.`,
+      description: "Tracks from Guilty Tracker.",
       isPublic: false,
       existingPlaylistId: state.activePlaylistId || "",
     });
@@ -990,7 +983,7 @@ function openScoreboardModal() {
               <div>
                 <div class="player-name">${esc(p.name)}</div>
                 <div class="small-note">
-                  ${p.correctCount} right${state.hitsterMode === "timeline" ? ` · ${p.timelineCount} timeline ${p.timelineCount === 1 ? "card" : "cards"}` : ""}${state.doubleDownEnabled ? ` · ${p.chipsLeft} ${p.chipsLeft === 1 ? "chip" : "chips"}` : ""}
+                  ${state.gameVariant === "hitster" && state.hitsterStyle === "timeline" ? `${p.timelineCount} timeline ${p.timelineCount === 1 ? "card" : "cards"}` : `${p.correctCount} right`}${state.doubleDownEnabled ? ` · ${p.chipsLeft} ${p.chipsLeft === 1 ? "chip" : "chips"}` : ""}
                 </div>
               </div>
             </div>
@@ -1008,7 +1001,7 @@ function closeScoreboardModal() {
 }
 
 /* ==========================================================================
-   Host Kahoot-Style PIN Room Engine
+   Host Kahoot Live Lobby Engine
    ========================================================================== */
 
 function buildSanitizedPlayerView(playerId) {
@@ -1020,52 +1013,71 @@ function buildSanitizedPlayerView(playerId) {
   }
 
   const isMrWhiteVariant = state.gameVariant === "mr_white";
-  const isPlayerMrWhite = isMrWhiteVariant && state.mrWhite?.mrWhiteId === playerId;
+  const isRealMrWhite = isMrWhiteVariant && state.mrWhite?.mrWhiteId === playerId;
+
+  // Secret song card for Mr. White song_pair / blank_song
+  let secretSong = null;
+  let showImpostorBadge = false;
+  if (isMrWhiteVariant) {
+    if (state.mrWhiteStyle === "song_pair") {
+      secretSong = isRealMrWhite ? state.mrWhite.impostorSong : state.mrWhite.civilianSong;
+      showImpostorBadge = false; // Keep who has the twin song a secret!
+    } else if (state.mrWhiteStyle === "blank_song") {
+      secretSong = isRealMrWhite ? null : state.mrWhite.civilianSong;
+      showImpostorBadge = isRealMrWhite;
+    } else {
+      showImpostorBadge = isRealMrWhite;
+    }
+  }
 
   let safeRound = null;
   if (state.phase === "round") {
     const slip = getCurrentSlip(state);
-    const owner = slip ? getPlayerById(state, slip.playerId) : null;
+    const owner = slip?.playerId ? getPlayerById(state, slip.playerId) : null;
     const revealed = state.roundSubPhase === "reveal" || state.roundSubPhase === "mrwhite_reveal";
     const latest = revealed ? state.roundHistory[state.roundHistory.length - 1] : null;
     const myEntry = latest?.voteBreakdown?.find((v) => v.voterId === playerId) || null;
     const accused = state.mrWhite?.accusedId ? getPlayerById(state, state.mrWhite.accusedId) : null;
     const mrWhitePlayer = state.mrWhite?.mrWhiteId ? getPlayerById(state, state.mrWhite.mrWhiteId) : null;
+    const blind = state.hideTitleUntilReveal || (state.gameVariant === "hitster" && state.hitsterSource === "random");
 
     safeRound = {
       roundNumber: isMrWhiteVariant ? state.mrWhite.roundNumber : state.roundIndex + 1,
-      totalRounds: isMrWhiteVariant ? state.potOrder.length : state.potOrder.length,
+      totalRounds: state.potOrder.length,
       listenIndex: state.mrWhite?.listenIndex || 0,
       subPhase: state.roundSubPhase,
       slipDrawn: true,
       revealed,
-      isMySong: slip ? slip.playerId === playerId : false,
-      ownerId: slip && (revealed || state.roundSubPhase === "mrwhite_listen") ? slip.playerId : null,
-      ownerName: slip && (revealed || state.roundSubPhase === "mrwhite_listen") ? owner?.name || "" : null,
+      isMySong: Boolean(slip?.playerId && slip.playerId === playerId),
+      ownerId: slip?.playerId && (revealed || state.roundSubPhase === "mrwhite_listen") ? slip.playerId : null,
+      ownerName: owner && (revealed || state.roundSubPhase === "mrwhite_listen") ? owner.name : null,
       releaseYear: revealed ? slip?.releaseYear || null : null,
       myGuessCorrect: Boolean(myEntry?.isCorrect),
       myTotalDelta: myEntry?.totalDelta ?? 0,
       myTimelinePlaced: Boolean(myEntry?.timelinePlaced),
       mySpeedBonus: Boolean(myEntry?.speedBonus),
-      sneakyBonusEarned: Boolean(revealed && slip && slip.playerId === playerId && latest?.sneakyAwarded),
-      title: slip ? (revealed || !state.hideTitleUntilReveal ? slip.title : "Mystery track") : "",
-      artist: slip ? (revealed || !state.hideTitleUntilReveal ? slip.artist : "Listen closely") : "",
-      artwork: slip ? (revealed || !state.hideTitleUntilReveal ? slip.artwork || "" : "") : "",
+      sneakyBonusEarned: Boolean(revealed && slip?.playerId === playerId && latest?.sneakyAwarded),
+      title: slip ? (revealed || !blind ? slip.title : "Mystery track") : "",
+      artist: slip ? (revealed || !blind ? slip.artist : "Listen closely") : "",
+      artwork: slip ? (revealed || !blind ? slip.artwork || "" : "") : "",
       accusedName: revealed ? accused?.name || "" : null,
       mrWhiteName: revealed ? mrWhitePlayer?.name || "" : null,
       caughtMrWhite: revealed ? Boolean(state.mrWhite?.caughtMrWhite) : false,
       mrWhiteTheme: revealed ? state.mrWhite?.theme || "" : null,
-      themeGuessResolved: Boolean(state.mrWhite?.themeGuessResolved),
-      mrWhiteGuessedTheme: Boolean(state.mrWhite?.mrWhiteGuessedTheme),
+      civilianSong: revealed ? state.mrWhite?.civilianSong : null,
+      impostorSong: revealed ? state.mrWhite?.impostorSong : null,
+      speakingOrder: state.mrWhite?.speakingOrder || [],
     };
   }
 
-  const myVoteMeta = state.currentVoteMeta[playerId] || {};
   return {
     code: state.roomCode,
     phase: state.phase,
     gameVariant: state.gameVariant,
-    hitsterMode: state.hitsterMode,
+    hitsterSource: state.hitsterSource,
+    hitsterStyle: state.hitsterStyle,
+    hitsterAlsoGuessOwner: state.hitsterAlsoGuessOwner,
+    mrWhiteStyle: state.mrWhiteStyle,
     timerSeconds: state.timerSeconds,
     doubleDownEnabled: state.doubleDownEnabled,
     roundStartedAt: state.roundStartedAt,
@@ -1076,11 +1088,12 @@ function buildSanitizedPlayerView(playerId) {
     mySlips,
     myTimeline: state.timelines[playerId] || createStarterTimeline(),
     myChips: state.doubleDownChips[playerId] ?? 2,
-    isMrWhite: isPlayerMrWhite,
-    secretTheme: isMrWhiteVariant && !isPlayerMrWhite ? state.mrWhite?.theme || "" : null,
+    isMrWhite: showImpostorBadge,
+    secretSong,
+    secretTheme: isMrWhiteVariant && state.mrWhiteStyle === "theme_bring" && !isRealMrWhite ? state.mrWhite?.theme || "" : null,
     currentRound: safeRound,
     myVote: state.currentVotes[playerId] || null,
-    myVoteMeta,
+    myVoteMeta: state.currentVoteMeta[playerId] || {},
     voteCount: Object.keys(state.currentVotes).length,
     scores: state.scores,
   };
@@ -1110,10 +1123,9 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
         state.players.push(existing);
         ensurePlayerExtras(state, existing.id);
         playSlipDrop();
-        showToast(`${cleanName} joined the room!`, "success");
+        showToast(`${cleanName} joined the Live Lobby!`, "success");
       }
-      // In Mr. White phone room, once 3+ players are present and roles haven't been dealt yet, deal roles!
-      if (state.gameVariant === "mr_white" && state.phase === "collect" && state.players.length >= 3 && !state.mrWhite.mrWhiteId) {
+      if (state.gameVariant === "mr_white" && state.mrWhiteStyle === "theme_bring" && state.phase === "collect" && state.players.length >= 3 && !state.mrWhite.mrWhiteId) {
         assignMrWhiteRoles(state);
       }
       saveGameState(state);
@@ -1154,21 +1166,22 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
     state.roomCode = res.pin;
     if (!keepPhase) {
       state.phase = "collect";
-      if (state.gameVariant === "mr_white" && state.players.length >= 3) {
+      if (state.gameVariant === "mr_white" && state.mrWhiteStyle === "theme_bring" && state.players.length >= 3) {
         assignMrWhiteRoles(state);
       }
     }
     saveGameState(state);
     startLocalHostMirrorPolling();
+    syncHostMirrorToLocal().catch(() => {});
     showToast(
       keepPhase
-        ? `Restored room PIN ${formatPinDisplay(res.pin)}.`
-        : `Room live! Share Game PIN ${formatPinDisplay(res.pin)}.`,
+        ? `Restored Live Lobby PIN ${formatPinDisplay(res.pin)}.`
+        : `Live Lobby open! Game PIN: ${formatPinDisplay(res.pin)}.`,
       "success"
     );
   } catch (err) {
     host.close();
-    showToast(err.message || "Could not open room.", "error");
+    showToast(err.message || "Could not open Live Lobby.", "error");
   } finally {
     runtime.roomOpening = false;
     render();
@@ -1178,7 +1191,7 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
 async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = false } = {}) {
   if (!runtime.roomHost || !state.roomCode) return;
   const slip = state.phase === "round" ? getCurrentSlip(state) : null;
-  const owner = slip ? getPlayerById(state, slip.playerId) : null;
+  const owner = slip?.playerId ? getPlayerById(state, slip.playerId) : null;
   const accused = state.mrWhite?.accusedId ? getPlayerById(state, state.mrWhite.accusedId) : null;
   const mrWhitePlayer = state.mrWhite?.mrWhiteId ? getPlayerById(state, state.mrWhite.mrWhiteId) : null;
   const revealed = state.roundSubPhase === "reveal" || state.roundSubPhase === "mrwhite_reveal";
@@ -1186,7 +1199,10 @@ async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = fa
   await runtime.roomHost.syncLocalMirror({
     phase: state.phase,
     gameVariant: state.gameVariant,
-    hitsterMode: state.hitsterMode,
+    hitsterSource: state.hitsterSource,
+    hitsterStyle: state.hitsterStyle,
+    hitsterAlsoGuessOwner: state.hitsterAlsoGuessOwner,
+    mrWhiteStyle: state.mrWhiteStyle,
     timerSeconds: state.timerSeconds,
     doubleDownEnabled: state.doubleDownEnabled,
     roundStartedAt: state.roundStartedAt,
@@ -1205,6 +1221,7 @@ async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = fa
             roundNumber: state.gameVariant === "mr_white" ? state.mrWhite.roundNumber : state.roundIndex + 1,
             totalRounds: state.potOrder.length,
             subPhase: state.roundSubPhase,
+            listenIndex: state.mrWhite?.listenIndex || 0,
             slipDrawn: true,
             revealed,
             showOwner: state.roundSubPhase === "mrwhite_listen",
@@ -1243,7 +1260,7 @@ function startLocalHostMirrorPolling() {
       }
     }
 
-    if (state.gameVariant === "mr_white" && state.phase === "collect" && state.players.length >= 3 && !state.mrWhite.mrWhiteId) {
+    if (state.gameVariant === "mr_white" && state.mrWhiteStyle === "theme_bring" && state.phase === "collect" && state.players.length >= 3 && !state.mrWhite.mrWhiteId) {
       assignMrWhiteRoles(state);
       changed = true;
     }
@@ -1281,7 +1298,7 @@ function startLocalHostMirrorPolling() {
       render();
       syncHostMirrorToLocal().catch(() => {});
     }
-  }, 1800);
+  }, 1600);
 }
 
 function closeHostRoom() {
@@ -1329,7 +1346,7 @@ function render() {
 }
 
 /* ==========================================================================
-   SVG Song Pot Visual Helper
+   Visual Helpers
    ========================================================================== */
 
 function renderPotVisualHtml(slipCount, maxVisual = 12) {
@@ -1357,47 +1374,37 @@ function renderPotVisualHtml(slipCount, maxVisual = 12) {
 }
 
 /* ==========================================================================
-   View 1: Lobby (Classic Pot / Music Mr. White + Hitster + Blitz + Double Down)
+   View 1: Kahoot-First Join Landing -> Host Mode Cards -> Dedicated Mode Setup
    ========================================================================== */
 
 function renderLobby() {
-  const roleSwitcherHtml = `
-    <div class="role-switcher-wrap">
-      <div class="segmented" role="radiogroup" aria-label="Host or join game">
-        <input type="radio" name="lobbyRole" id="role-host" value="host" ${runtime.lobbyView === "host" ? "checked" : ""} />
-        <label for="role-host">Host a club night</label>
-        <input type="radio" name="lobbyRole" id="role-join" value="join" ${runtime.lobbyView === "join" ? "checked" : ""} />
-        <label for="role-join">Join with Game PIN</label>
-      </div>
-    </div>
-  `;
-
-  if (runtime.lobbyView === "join") {
+  // 1) KAHOOT-STYLE PIN JOIN LANDING (Default Screen on Open!)
+  if (runtime.lobbyScreen === "join") {
     dom.main.innerHTML = `
-      ${roleSwitcherHtml}
-      <section class="handoff-stage" style="margin-top: 8px;">
-        <h1>Join Guilty Tracker</h1>
-        <p>Enter the 6-digit Game PIN shown on the host screen and your name.</p>
+      <section class="kahoot-landing">
+        <h1>Enter Game PIN</h1>
+        <p>Join a live Guilty Tracker game right from your phone.</p>
 
-        <form id="lobby-pin-join-form" style="display: flex; flex-direction: column; gap: 14px; max-width: 360px; margin: 0 auto; text-align: left;">
-          <div class="field">
-            <label for="join-pin-input">Game PIN</label>
-            <input type="text" id="join-pin-input" class="text-input pin-input" inputmode="numeric" placeholder="482 917" maxlength="9" value="${esc(formatPinDisplay(runtime.phoneRoomPin))}" autocomplete="off" required />
-          </div>
+        <div class="kahoot-join-card">
+          <form id="lobby-pin-join-form" style="display: flex; flex-direction: column; gap: 14px;">
+            <div class="field">
+              <label for="join-pin-input">Game PIN</label>
+              <input type="text" id="join-pin-input" class="text-input pin-input" inputmode="numeric" placeholder="482 917" maxlength="9" value="${esc(formatPinDisplay(runtime.phoneRoomPin))}" autocomplete="off" required />
+            </div>
 
-          <div class="field">
-            <label for="join-name-input">Your name</label>
-            <input type="text" id="join-name-input" class="text-input" placeholder="e.g. Sanne" maxlength="28" value="${esc(runtime.phonePlayerName)}" autocomplete="off" required />
-          </div>
+            <div class="field">
+              <label for="join-name-input">Nickname</label>
+              <input type="text" id="join-name-input" class="text-input" placeholder="e.g. Sanne" maxlength="28" value="${esc(runtime.phonePlayerName)}" autocomplete="off" required />
+            </div>
 
-          <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>
-            ${runtime.phoneJoining ? "Connecting to room..." : "Join game"}
-          </button>
-        </form>
+            <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>
+              ${runtime.phoneJoining ? "Joining game..." : "Enter"}
+            </button>
+          </form>
+        </div>
       </section>
     `;
 
-    wireLobbyRoleSwitcher();
     document.getElementById("lobby-pin-join-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const pin = normalizePin(document.getElementById("join-pin-input").value);
@@ -1407,85 +1414,171 @@ function renderLobby() {
     return;
   }
 
-  const isMrWhite = state.gameVariant === "mr_white";
-  const minPlayers = isMrWhite ? 3 : 2;
-  const requiredPerPlayer = getRequiredSlipsPerPlayer(state);
-  const plannedSlips = state.players.length * requiredPerPlayer;
-  const canStart = state.players.length >= minPlayers || state.mode === "room";
-
-  dom.main.innerHTML = `
-    ${roleSwitcherHtml}
-    <section class="workspace-grid">
-      <div class="surface-panel">
-        <div class="lobby-head">
-          <h1>${isMrWhite ? "Music Mr. White: spot the musical impostor" : "Drop your guilty pleasures, guess who picked them"}</h1>
-          <p>${
-            isMrWhite
-              ? "Everyone gets the same secret music theme except one hidden Mr. White. Each player picks 1 song, everyone listens, and the club votes out who didn't know the theme."
-              : "Everyone secretly adds songs to the pot. One host controls the music, plays each track automatically, and players score points for guessing whose song it is."
-          }</p>
+  // 2) HOST MODE CARDS PICKER (Distinct Game Modes!)
+  if (runtime.lobbyScreen === "host_modes") {
+    dom.main.innerHTML = `
+      <section>
+        <div class="mode-picker-head">
+          <h1>Choose a game mode</h1>
+          <p>Pick a music game to host. Each mode opens its own Live Lobby with a 6-digit PIN and QR code.</p>
         </div>
 
-        <div class="section-block">
-          <h2>Club players</h2>
-          <form class="input-row" id="add-player-form" style="margin-top: 12px;">
-            <label for="player-name-input" class="sr-only">Player name</label>
-            <input type="text" id="player-name-input" class="text-input" placeholder="Add a player name (e.g. Sanne)" maxlength="28" autocomplete="off" />
-            <button type="submit" class="btn-secondary">Add player</button>
-          </form>
+        <div class="mode-cards-grid">
+          <button type="button" class="mode-card" data-choose-mode="guilty_pot" style="--mode-accent: #1ED760;">
+            <span class="mode-card-icon" aria-hidden="true">
+              <svg viewBox="0 0 36 36" width="30" height="30" fill="none">
+                <path d="M8 17C8 24.5 12.4 29 18 29C23.6 29 28 24.5 28 17H8Z" fill="#1ED760" />
+                <rect x="11" y="7" width="9" height="10" rx="1.5" transform="rotate(-12 11 7)" fill="#F5F1E6" />
+                <rect x="17" y="8" width="9" height="10" rx="1.5" transform="rotate(14 17 8)" fill="#E4DECB" />
+              </svg>
+            </span>
+            <h2>Guilty Pot</h2>
+            <p class="small-note">Everyone secretly drops their own songs into the pot. One host plays each track and players score points guessing who brought it.</p>
+            <span class="mode-card-cta">Configure Guilty Pot →</span>
+          </button>
 
-          ${
-            state.players.length > 0
-              ? `<ul class="roster-list">
-                  ${state.players
+          <button type="button" class="mode-card" data-choose-mode="hitster" style="--mode-accent: #4DA3FF;">
+            <span class="mode-card-icon" aria-hidden="true">
+              <svg viewBox="0 0 36 36" width="30" height="30" fill="none">
+                <line x1="5" y1="24" x2="31" y2="24" stroke="#4DA3FF" stroke-width="2.2" stroke-linecap="round" />
+                <rect x="6" y="10" width="7" height="10" rx="1.5" fill="#F5F1E6" />
+                <rect x="14.5" y="7" width="7" height="13" rx="1.5" fill="#4DA3FF" />
+                <rect x="23" y="11" width="7" height="9" rx="1.5" fill="#F5F1E6" />
+              </svg>
+            </span>
+            <h2>Hitster Timeline</h2>
+            <p class="small-note">Build a chronological timeline of hits from 1969 to today. Play instantly with Random Hits or use songs submitted by your club.</p>
+            <span class="mode-card-cta">Configure Hitster →</span>
+          </button>
+
+          <button type="button" class="mode-card" data-choose-mode="mr_white" style="--mode-accent: #FF6B4A;">
+            <span class="mode-card-icon" aria-hidden="true">
+              <svg viewBox="0 0 36 36" width="30" height="30" fill="none">
+                <circle cx="14" cy="18" r="9" stroke="#F5F1E6" stroke-width="2" />
+                <circle cx="14" cy="18" r="2.5" fill="#F5F1E6" />
+                <circle cx="22" cy="18" r="9" stroke="#FF6B4A" stroke-width="2" />
+                <circle cx="22" cy="18" r="2.5" fill="#FF6B4A" />
+              </svg>
+            </span>
+            <h2>Music Mr. White</h2>
+            <p class="small-note">Two closely related songs: everyone secretly gets the same song except 1 hidden Mr. White who gets a close twin (or no song at all).</p>
+            <span class="mode-card-cta">Configure Mr. White →</span>
+          </button>
+        </div>
+      </section>
+    `;
+
+    dom.main.querySelectorAll("[data-choose-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.gameVariant = btn.dataset.chooseMode;
+        if (!state.mode) state.mode = "room"; // Live Lobby default!
+        runtime.lobbyScreen = "host_setup";
+        saveGameState(state);
+        render();
+      });
+    });
+    return;
+  }
+
+  // 3) DEDICATED SETUP SCREEN FOR THE CHOSEN MODE
+  renderDedicatedModeSetup();
+}
+
+function renderDedicatedModeSetup() {
+  const variant = state.gameVariant;
+  const isLiveLobby = state.mode === "room";
+  const minPlayers = variant === "mr_white" ? 3 : variant === "hitster" && state.hitsterSource === "random" ? 1 : 2;
+  const canStart = isLiveLobby || state.players.length >= minPlayers;
+
+  const titles = {
+    guilty_pot: {
+      h1: "Guilty Pot",
+      sub: "Everyone secretly adds songs to the pot. Spin each track automatically and guess who brought it.",
+      demoLabel: "Try 4-player Guilty Pot demo",
+      startPass: "Start filling the pot",
+    },
+    hitster: {
+      h1: "Hitster Timeline",
+      sub:
+        state.hitsterSource === "random"
+          ? "Instant play using our built-in deck of iconic hits from 1969 to 2024. Place each song in chronological order."
+          : "Players drop their own songs into the pot, then race to place every song on their timeline.",
+      demoLabel: "Try instant Hitster Timeline demo",
+      startPass: state.hitsterSource === "random" ? "Start Random Hitster now" : "Start collecting songs",
+    },
+    mr_white: {
+      h1: "Music Mr. White",
+      sub:
+        state.mrWhiteStyle === "song_pair"
+          ? "Everyone secretly gets the same song except 1 hidden impostor who gets a closely related twin song. Give clues and vote them out."
+          : state.mrWhiteStyle === "blank_song"
+            ? "Everyone secretly gets the same song except 1 Mr. White who gets no song at all and must bluff."
+            : "Everyone gets the same secret music theme except 1 Mr. White. Each player brings 1 song, then vote out who didn't know the theme.",
+      demoLabel: "Try 4-player Mr. White demo",
+      startPass: state.mrWhiteStyle === "theme_bring" ? "Deal secret themes" : "Deal secret song cards",
+    },
+  }[variant];
+
+  // Mode-specific configuration block
+  let modeOptionsHtml = "";
+  if (variant === "guilty_pot") {
+    modeOptionsHtml = `
+      <div class="field">
+        <label>Songs per player</label>
+        <div class="segmented" role="radiogroup" aria-label="Songs per player">
+          ${[1, 2, 3, 4]
+            .map(
+              (n) => `
+            <input type="radio" name="songsPerPlayer" id="spp-${n}" value="${n}" ${state.songsPerPlayer === n ? "checked" : ""} />
+            <label for="spp-${n}">${n}</label>`
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+  } else if (variant === "hitster") {
+    modeOptionsHtml = `
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px;">
+        <div class="field">
+          <label>Music source</label>
+          <div class="segmented" role="radiogroup" aria-label="Hitster music source">
+            <input type="radio" name="hitsterSource" id="hsrc-random" value="random" ${state.hitsterSource === "random" ? "checked" : ""} />
+            <label for="hsrc-random">Random Hits</label>
+            <input type="radio" name="hitsterSource" id="hsrc-players" value="players" ${state.hitsterSource === "players" ? "checked" : ""} />
+            <label for="hsrc-players">Player Picks</label>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Hitster challenge</label>
+          <div class="segmented" role="radiogroup" aria-label="Hitster challenge">
+            <input type="radio" name="hitsterStyle" id="hsty-tl" value="timeline" ${state.hitsterStyle === "timeline" ? "checked" : ""} />
+            <label for="hsty-tl">Timeline</label>
+            <input type="radio" name="hitsterStyle" id="hsty-yr" value="year" ${state.hitsterStyle === "year" ? "checked" : ""} />
+            <label for="hsty-yr">Exact Year</label>
+          </div>
+        </div>
+      </div>
+
+      <div style="margin-top: 16px;">
+        ${
+          state.hitsterSource === "random"
+            ? `<div class="field">
+                <label>Number of random songs</label>
+                <div class="segmented" role="radiogroup" aria-label="Number of rounds">
+                  ${[8, 10, 15]
                     .map(
-                      (p) => `
-                    <li class="roster-item">
-                      <div class="player-identity">
-                        <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
-                        <span class="player-name">${esc(p.name)}</span>
-                      </div>
-                      <button type="button" class="btn-danger-link" data-remove-player="${esc(p.id)}" aria-label="Remove ${esc(p.name)}">Remove</button>
-                    </li>`
+                      (n) => `
+                    <input type="radio" name="hitsterRoundCount" id="hrc-${n}" value="${n}" ${state.hitsterRoundCount === n ? "checked" : ""} />
+                    <label for="hrc-${n}">${n} songs</label>`
                     )
                     .join("")}
-                </ul>`
-              : `<p class="small-note" style="margin-top: 14px;">Add at least ${minPlayers} players here, or pick Phone room below so everyone joins with a 6-digit Game PIN.</p>`
-          }
-        </div>
-
-        <div class="section-block">
-          <h2>Game setup</h2>
-          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-top: 12px;">
-            <div class="field">
-              <label>Game mode</label>
-              <div class="segmented" role="radiogroup" aria-label="Game variant">
-                <input type="radio" name="gameVariant" id="var-classic" value="classic" ${!isMrWhite ? "checked" : ""} />
-                <label for="var-classic">Classic pot</label>
-                <input type="radio" name="gameVariant" id="var-mrwhite" value="mr_white" ${isMrWhite ? "checked" : ""} />
-                <label for="var-mrwhite">Mr. White</label>
-              </div>
-            </div>
-
-            <div class="field">
-              <label>How players join</label>
-              <div class="segmented" role="radiogroup" aria-label="Play mode">
-                <input type="radio" name="playMode" id="mode-pass" value="pass" ${state.mode === "pass" ? "checked" : ""} />
-                <label for="mode-pass">Single device</label>
-                <input type="radio" name="playMode" id="mode-room" value="room" ${state.mode === "room" ? "checked" : ""} />
-                <label for="mode-room">Phone room</label>
-              </div>
-            </div>
-          </div>
-
-          ${
-            !isMrWhite
-              ? `
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-top: 16px;">
-              <div class="field">
+                </div>
+              </div>`
+            : `<div class="field">
                 <label>Songs per player</label>
                 <div class="segmented" role="radiogroup" aria-label="Songs per player">
-                  ${[1, 2, 3, 4]
+                  ${[1, 2, 3]
                     .map(
                       (n) => `
                     <input type="radio" name="songsPerPlayer" id="spp-${n}" value="${n}" ${state.songsPerPlayer === n ? "checked" : ""} />
@@ -1493,28 +1586,73 @@ function renderLobby() {
                     )
                     .join("")}
                 </div>
-              </div>
+              </div>`
+        }
+      </div>
+    `;
+  } else if (variant === "mr_white") {
+    modeOptionsHtml = `
+      <div class="field">
+        <label>Mr. White variant</label>
+        <div class="segmented" role="radiogroup" aria-label="Mr. White variant">
+          <input type="radio" name="mrWhiteStyle" id="mrw-pair" value="song_pair" ${state.mrWhiteStyle === "song_pair" ? "checked" : ""} />
+          <label for="mrw-pair">2 Close Songs</label>
+          <input type="radio" name="mrWhiteStyle" id="mrw-blank" value="blank_song" ${state.mrWhiteStyle === "blank_song" ? "checked" : ""} />
+          <label for="mrw-blank">Blank Mr. White</label>
+          <input type="radio" name="mrWhiteStyle" id="mrw-theme" value="theme_bring" ${state.mrWhiteStyle === "theme_bring" ? "checked" : ""} />
+          <label for="mrw-theme">Secret Theme</label>
+        </div>
+      </div>
 
+      ${
+        state.mrWhiteStyle === "theme_bring"
+          ? `<div class="field" style="margin-top: 14px;">
+              <label for="mrwhite-custom-theme">Custom secret theme (optional — leave blank for random)</label>
+              <input type="text" id="mrwhite-custom-theme" class="text-input" placeholder="e.g. 90s Eurodance, Karaoke Ballads" value="${esc(state.mrWhiteCustomTheme || "")}" maxlength="80" />
+            </div>`
+          : `<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 14px;">
               <div class="field">
-                <label>Hitster bonus</label>
-                <div class="segmented" role="radiogroup" aria-label="Hitster mode">
-                  <input type="radio" name="hitsterMode" id="hit-off" value="off" ${state.hitsterMode === "off" ? "checked" : ""} />
-                  <label for="hit-off">Off</label>
-                  <input type="radio" name="hitsterMode" id="hit-year" value="year" ${state.hitsterMode === "year" ? "checked" : ""} />
-                  <label for="hit-year">Year</label>
-                  <input type="radio" name="hitsterMode" id="hit-tl" value="timeline" ${state.hitsterMode === "timeline" ? "checked" : ""} />
-                  <label for="hit-tl">Timeline</label>
-                </div>
+                <label for="mrw-song-a">Custom Club Song (optional)</label>
+                <input type="text" id="mrw-song-a" class="text-input" placeholder="Blank = random hit pair" value="${esc(state.mrWhiteCustomSongA || "")}" maxlength="90" />
               </div>
+              ${
+                state.mrWhiteStyle === "song_pair"
+                  ? `<div class="field">
+                      <label for="mrw-song-b">Custom Twin Song (optional)</label>
+                      <input type="text" id="mrw-song-b" class="text-input" placeholder="Blank = random twin hit" value="${esc(state.mrWhiteCustomSongB || "")}" maxlength="90" />
+                    </div>`
+                  : ""
+              }
             </div>`
-              : `
-            <div class="field" style="margin-top: 16px;">
-              <label for="mrwhite-custom-theme">Secret music theme (leave blank for random club theme)</label>
-              <input type="text" id="mrwhite-custom-theme" class="text-input" placeholder="Random (e.g. 80s Synthpop, Eurodance, Karaoke Ballads)" value="${esc(state.mrWhiteCustomTheme || "")}" maxlength="80" />
-            </div>`
-          }
+      }
+    `;
+  }
 
-          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-top: 16px;">
+  dom.main.innerHTML = `
+    <div style="margin-bottom: 16px;">
+      <button type="button" class="text-btn" id="btn-back-to-modes" style="padding-left: 0;">← All game modes</button>
+    </div>
+
+    <section class="workspace-grid">
+      <div class="surface-panel">
+        <div class="lobby-head">
+          <h1>${esc(titles.h1)}</h1>
+          <p>${esc(titles.sub)}</p>
+        </div>
+
+        <div class="section-block">
+          <h2>Lobby style</h2>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin-top: 12px;">
+            <div class="field">
+              <label>How players join</label>
+              <div class="segmented" role="radiogroup" aria-label="Lobby style">
+                <input type="radio" name="playMode" id="mode-room" value="room" ${isLiveLobby ? "checked" : ""} />
+                <label for="mode-room">Live Lobby</label>
+                <input type="radio" name="playMode" id="mode-pass" value="pass" ${!isLiveLobby ? "checked" : ""} />
+                <label for="mode-pass">Pass &amp; Play</label>
+              </div>
+            </div>
+
             <div class="field">
               <label>Fast Finger Blitz timer</label>
               <div class="segmented" role="radiogroup" aria-label="Blitz timer">
@@ -1532,33 +1670,55 @@ function renderLobby() {
                   .join("")}
               </div>
             </div>
-
-            ${
-              state.mode === "pass"
-                ? `<div class="field">
-                    <label>Voting style</label>
-                    <div class="segmented" role="radiogroup" aria-label="Voting style">
-                      <input type="radio" name="votingStyle" id="vote-table" value="table" ${state.votingStyle === "table" ? "checked" : ""} />
-                      <label for="vote-table">Quick table</label>
-                      <input type="radio" name="votingStyle" id="vote-secret" value="secret" ${state.votingStyle === "secret" ? "checked" : ""} />
-                      <label for="vote-secret">Secret pass</label>
-                    </div>
-                  </div>`
-                : ""
-            }
           </div>
+
+          ${
+            !isLiveLobby
+              ? `<div style="margin-top: 18px;">
+                  <h3>Players on this device</h3>
+                  <form class="input-row" id="add-player-form" style="margin-top: 10px;">
+                    <label for="player-name-input" class="sr-only">Player name</label>
+                    <input type="text" id="player-name-input" class="text-input" placeholder="Add a player name (e.g. Sanne)" maxlength="28" autocomplete="off" />
+                    <button type="submit" class="btn-secondary">Add player</button>
+                  </form>
+                  ${
+                    state.players.length > 0
+                      ? `<ul class="roster-list">
+                          ${state.players
+                            .map(
+                              (p) => `
+                            <li class="roster-item">
+                              <div class="player-identity">
+                                <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
+                                <span class="player-name">${esc(p.name)}</span>
+                              </div>
+                              <button type="button" class="btn-danger-link" data-remove-player="${esc(p.id)}">Remove</button>
+                            </li>`
+                            )
+                            .join("")}
+                        </ul>`
+                      : `<p class="small-note" style="margin-top: 10px;">Add at least ${minPlayers} ${minPlayers === 1 ? "player" : "players"} to play Pass &amp; Play.</p>`
+                  }
+                </div>`
+              : `<p class="small-note" style="margin-top: 12px;">Players join straight from their phones by entering your 6-digit Game PIN or scanning the QR code.</p>`
+          }
+        </div>
+
+        <div class="section-block">
+          <h2>Mode rules</h2>
+          <div style="margin-top: 12px;">${modeOptionsHtml}</div>
 
           <div style="margin-top: 16px;">
             <label class="switch-row">
               <span class="switch-copy">
                 <span class="switch-title">Double Down chips</span>
-                <span class="switch-desc">2 chips per player: bet on your guess for +2 pts if right, or -1 pt if wrong.</span>
+                <span class="switch-desc">2 chips per player: bet for bonus points if right, or -1 pt if wrong.</span>
               </span>
               <input type="checkbox" class="switch-input" id="toggle-doubledown" ${state.doubleDownEnabled ? "checked" : ""} />
             </label>
 
             ${
-              !isMrWhite
+              variant === "guilty_pot"
                 ? `<label class="switch-row">
                     <span class="switch-copy">
                       <span class="switch-title">Sneaky pick bonus</span>
@@ -1566,13 +1726,24 @@ function renderLobby() {
                     </span>
                     <input type="checkbox" class="switch-input" id="toggle-sneaky" ${state.sneakyBonus ? "checked" : ""} />
                   </label>
-
                   <label class="switch-row">
                     <span class="switch-copy">
                       <span class="switch-title">Blind listening mode</span>
-                      <span class="switch-desc">Hide song title and artwork while playing, Hitster style.</span>
+                      <span class="switch-desc">Hide song title and artwork while playing.</span>
                     </span>
                     <input type="checkbox" class="switch-input" id="toggle-blind" ${state.hideTitleUntilReveal ? "checked" : ""} />
+                  </label>`
+                : ""
+            }
+
+            ${
+              variant === "hitster" && state.hitsterSource === "players"
+                ? `<label class="switch-row">
+                    <span class="switch-copy">
+                      <span class="switch-title">Also guess who picked each song</span>
+                      <span class="switch-desc">Optional +1 bonus point for spotting which friend dropped the track.</span>
+                    </span>
+                    <input type="checkbox" class="switch-input" id="toggle-hitster-who" ${state.hitsterAlsoGuessOwner ? "checked" : ""} />
                   </label>`
                 : ""
             }
@@ -1581,60 +1752,40 @@ function renderLobby() {
       </div>
 
       <aside class="surface-panel pot-stage">
-        ${renderPotVisualHtml(plannedSlips)}
+        ${renderPotVisualHtml(variant === "hitster" && state.hitsterSource === "random" ? state.hitsterRoundCount : Math.max(4, state.players.length * 2))}
         <div>
           <div class="pot-count-readout">
-            ${
-              state.players.length > 0
-                ? `${state.players.length} ${state.players.length === 1 ? "player" : "players"}, ${plannedSlips} slips planned`
-                : state.mode === "room"
-                  ? isMrWhite
-                    ? "Host Music Mr. White room"
-                    : "Host a live Game PIN room"
-                  : "Your song pot is empty"
-            }
+            ${isLiveLobby ? "Ready to open Live Lobby" : `${state.players.length} ${state.players.length === 1 ? "player" : "players"} ready`}
           </div>
           <p class="small-note" style="margin-top: 6px;">
             ${
-              isMrWhite
-                ? "1 hidden player gets no theme and must bluff. Needs at least 3 players."
-                : state.hitsterMode === "timeline"
-                  ? "Hitster Timeline active: players place each song in chronological order on their personal timeline (+2 pts)."
-                  : state.hitsterMode === "year"
-                    ? "Who & When active: players guess the owner and the release year for bonus points."
-                    : "1 host controls music playback with instant audio previews or Spotify Connect."
+              isLiveLobby
+                ? "Creates a 6-digit Kahoot Game PIN & QR code. One host controls the music on this screen."
+                : "All players share this single screen while one host controls the music."
             }
           </p>
         </div>
 
-        <button type="button" class="btn-primary btn-block" id="btn-start-collect" ${canStart && !runtime.roomOpening ? "" : "disabled"}>
-          ${
-            runtime.roomOpening
-              ? "Opening live room..."
-              : state.mode === "room"
-                ? isMrWhite
-                  ? "Host Mr. White room & PIN"
-                  : "Host room & get Game PIN"
-                : isMrWhite
-                  ? "Deal secret Mr. White roles"
-                  : "Start filling the pot"
-          }
+        <button type="button" class="btn-primary btn-block" id="btn-launch-mode" ${canStart && !runtime.roomOpening ? "" : "disabled"}>
+          ${runtime.roomOpening ? "Opening Live Lobby..." : isLiveLobby ? "Open Live Lobby & get PIN" : titles.startPass}
         </button>
 
-        <button type="button" class="text-btn" id="btn-load-demo">
-          Try 4-player demo (Timeline + Blitz + Double Down)
+        <button type="button" class="text-btn" id="btn-load-mode-demo">
+          ${esc(titles.demoLabel)}
         </button>
       </aside>
     </section>
   `;
 
-  wireLobbyRoleSwitcher();
+  document.getElementById("btn-back-to-modes").addEventListener("click", () => {
+    runtime.lobbyScreen = "host_modes";
+    render();
+  });
 
-  const form = document.getElementById("add-player-form");
-  const nameInput = document.getElementById("player-name-input");
-  form.addEventListener("submit", (e) => {
+  document.getElementById("add-player-form")?.addEventListener("submit", (e) => {
     e.preventDefault();
-    const res = addPlayer(state, nameInput.value);
+    const inp = document.getElementById("player-name-input");
+    const res = addPlayer(state, inp.value);
     if (!res.ok) {
       showToast(res.error, "error");
       return;
@@ -1651,30 +1802,9 @@ function renderLobby() {
     });
   });
 
-  dom.main.querySelectorAll('input[name="gameVariant"]').forEach((r) => {
-    r.addEventListener("change", (e) => {
-      state.gameVariant = e.target.value;
-      persistAndRender();
-    });
-  });
-
   dom.main.querySelectorAll('input[name="playMode"]').forEach((r) => {
     r.addEventListener("change", (e) => {
       state.mode = e.target.value;
-      persistAndRender();
-    });
-  });
-
-  dom.main.querySelectorAll('input[name="songsPerPlayer"]').forEach((r) => {
-    r.addEventListener("change", (e) => {
-      state.songsPerPlayer = Number(e.target.value);
-      persistAndRender();
-    });
-  });
-
-  dom.main.querySelectorAll('input[name="hitsterMode"]').forEach((r) => {
-    r.addEventListener("change", (e) => {
-      state.hitsterMode = e.target.value;
       persistAndRender();
     });
   });
@@ -1686,15 +1816,53 @@ function renderLobby() {
     });
   });
 
-  dom.main.querySelectorAll('input[name="votingStyle"]').forEach((r) => {
+  dom.main.querySelectorAll('input[name="songsPerPlayer"]').forEach((r) => {
     r.addEventListener("change", (e) => {
-      state.votingStyle = e.target.value;
+      state.songsPerPlayer = Number(e.target.value);
+      persistAndRender();
+    });
+  });
+
+  dom.main.querySelectorAll('input[name="hitsterSource"]').forEach((r) => {
+    r.addEventListener("change", (e) => {
+      state.hitsterSource = e.target.value;
+      persistAndRender();
+    });
+  });
+
+  dom.main.querySelectorAll('input[name="hitsterStyle"]').forEach((r) => {
+    r.addEventListener("change", (e) => {
+      state.hitsterStyle = e.target.value;
+      persistAndRender();
+    });
+  });
+
+  dom.main.querySelectorAll('input[name="hitsterRoundCount"]').forEach((r) => {
+    r.addEventListener("change", (e) => {
+      state.hitsterRoundCount = Number(e.target.value);
+      persistAndRender();
+    });
+  });
+
+  dom.main.querySelectorAll('input[name="mrWhiteStyle"]').forEach((r) => {
+    r.addEventListener("change", (e) => {
+      state.mrWhiteStyle = e.target.value;
       persistAndRender();
     });
   });
 
   document.getElementById("mrwhite-custom-theme")?.addEventListener("input", (e) => {
     state.mrWhiteCustomTheme = e.target.value;
+    saveGameState(state);
+  });
+
+  document.getElementById("mrw-song-a")?.addEventListener("input", (e) => {
+    state.mrWhiteCustomSongA = e.target.value;
+    saveGameState(state);
+  });
+
+  document.getElementById("mrw-song-b")?.addEventListener("input", (e) => {
+    state.mrWhiteCustomSongB = e.target.value;
     saveGameState(state);
   });
 
@@ -1713,8 +1881,13 @@ function renderLobby() {
     persistAndRender();
   });
 
-  document.getElementById("btn-start-collect")?.addEventListener("click", async () => {
-    if (state.mode === "room") {
+  document.getElementById("toggle-hitster-who")?.addEventListener("change", (e) => {
+    state.hitsterAlsoGuessOwner = e.target.checked;
+    persistAndRender();
+  });
+
+  document.getElementById("btn-launch-mode").addEventListener("click", async () => {
+    if (isLiveLobby) {
       await openKahootHostRoom();
       return;
     }
@@ -1728,27 +1901,18 @@ function renderLobby() {
     persistAndRender();
   });
 
-  document.getElementById("btn-load-demo")?.addEventListener("click", () => {
+  document.getElementById("btn-load-mode-demo").addEventListener("click", () => {
     closeHostRoom();
-    state = buildDemoClubState();
+    state = buildDemoForVariant(variant);
     playSlipDrop();
     saveGameState(state);
     render();
-    showToast("Loaded 4-player demo with Timeline, 25s Blitz & Double Down!", "success");
-  });
-}
-
-function wireLobbyRoleSwitcher() {
-  dom.main.querySelectorAll('input[name="lobbyRole"]').forEach((r) => {
-    r.addEventListener("change", (e) => {
-      runtime.lobbyView = e.target.value;
-      render();
-    });
+    showToast(`Loaded 4-player ${titles.h1} demo!`, "success");
   });
 }
 
 /* ==========================================================================
-   View 2: Fill the Pot (Classic OR Mr. White Secret Role & Theme Reveal)
+   View 2: Collect / Live Lobby Waiting Room
    ========================================================================== */
 
 function renderCollect() {
@@ -1757,6 +1921,7 @@ function renderCollect() {
     return;
   }
 
+  // Pass & Play song submission (Guilty Pot, Hitster Player Picks, or Mr. White Secret Theme)
   const currentPlayer = state.players[state.collectPlayerIndex];
   if (!currentPlayer) {
     const res = finalizeAndShufflePot(state, { preserveScores: state.gameVariant === "mr_white" && state.mrWhite.roundNumber > 1 });
@@ -1769,15 +1934,15 @@ function renderCollect() {
   }
 
   const requiredSlips = getRequiredSlipsPerPlayer(state);
-  const isMrWhiteVariant = state.gameVariant === "mr_white";
-  const isThisPlayerMrWhite = isMrWhiteVariant && state.mrWhite?.mrWhiteId === currentPlayer.id;
+  const isMrWhiteTheme = state.gameVariant === "mr_white" && state.mrWhiteStyle === "theme_bring";
+  const isThisPlayerMrWhite = isMrWhiteTheme && state.mrWhite?.mrWhiteId === currentPlayer.id;
 
   if (!state.collectPrivacyOpen) {
     dom.main.innerHTML = `
       <section class="handoff-stage">
         <div class="handoff-avatar" style="background-color: ${esc(currentPlayer.color)}">${esc(getInitials(currentPlayer.name))}</div>
         <h1>${esc(currentPlayer.name)}'s secret turn</h1>
-        <p>Player ${state.collectPlayerIndex + 1} of ${state.players.length}. Keep the screen hidden so nobody sees ${isMrWhiteVariant ? "your role, theme, or song" : `your ${requiredSlips} secret ${requiredSlips === 1 ? "song" : "songs"}`}.</p>
+        <p>Player ${state.collectPlayerIndex + 1} of ${state.players.length}. Keep the screen hidden while you pick ${isMrWhiteTheme ? "your theme song" : `${requiredSlips} ${requiredSlips === 1 ? "song" : "songs"}`}.</p>
         <button type="button" class="btn-primary" id="btn-open-turn">I'm ${esc(currentPlayer.name)}, show my screen</button>
       </section>
     `;
@@ -1797,15 +1962,15 @@ function renderCollect() {
   const remaining = Math.max(0, requiredSlips - mySlips.length);
   const isLastPlayer = state.collectPlayerIndex >= state.players.length - 1;
 
-  const mrWhiteCardHtml = isMrWhiteVariant
+  const mrWhiteCardHtml = isMrWhiteTheme
     ? isThisPlayerMrWhite
       ? `<div class="mrwhite-role-card is-impostor">
           <h3>You are MR. WHITE</h3>
-          <p class="small-note" style="color: var(--text);">You do not know the secret music theme. Pick any bluff song to blend in, listen closely to everyone else's songs, and try to figure out the theme!</p>
+          <p class="small-note" style="color: var(--text);">You do not know the secret music theme. Pick any bluff song and blend in!</p>
         </div>`
       : `<div class="mrwhite-role-card">
           <h3>Secret music theme: ${esc(state.mrWhite.theme)}</h3>
-          <p class="small-note" style="color: var(--text);">Pick 1 song that fits this theme so the club knows you're innocent, without making it too obvious for Mr. White.</p>
+          <p class="small-note" style="color: var(--text);">Pick 1 song that fits this theme without making it too obvious for Mr. White.</p>
         </div>`
     : "";
 
@@ -1816,9 +1981,7 @@ function renderCollect() {
           <span class="player-avatar" style="background-color: ${esc(currentPlayer.color)}">${esc(getInitials(currentPlayer.name))}</span>
           <div>
             <h2>${esc(currentPlayer.name)}'s secret slip${requiredSlips === 1 ? "" : "s"}</h2>
-            <p class="small-note">
-              ${remaining > 0 ? `Drop ${remaining} more ${remaining === 1 ? "song" : "songs"} into the pot.` : "All set. Hide your screen before continuing."}
-            </p>
+            <p class="small-note">${remaining > 0 ? `Drop ${remaining} more ${remaining === 1 ? "song" : "songs"}.` : "All set! Hide your screen before continuing."}</p>
           </div>
         </div>
 
@@ -1829,33 +1992,22 @@ function renderCollect() {
             ? `
           <form class="input-row" id="song-search-form" style="margin-top: 12px;">
             <label for="song-search-input" class="sr-only">Search song or paste Spotify link</label>
-            <input
-              type="text"
-              id="song-search-input"
-              class="text-input"
-              placeholder="${runtime.spotifyConnected ? "Search Spotify or paste a Spotify song link" : "Search song & artist, or paste a Spotify link"}"
-              value="${esc(runtime.searchQuery)}"
-              autocomplete="off"
-            />
+            <input type="text" id="song-search-input" class="text-input" placeholder="${runtime.spotifyConnected ? "Search Spotify or paste a Spotify song link" : "Search song & artist, or paste a Spotify link"}" value="${esc(runtime.searchQuery)}" autocomplete="off" />
             <button type="submit" class="btn-secondary">${runtime.searchLoading ? "Searching..." : "Search"}</button>
           </form>
-
           ${renderSearchResultsHtml()}
-
           <div style="margin-top: 14px;">
             <button type="button" class="text-btn" id="btn-toggle-manual" style="padding-left: 0;">
-              ${runtime.manualEntryOpen ? "Hide manual paper slip" : "Or write song & artist manually like paper"}
+              ${runtime.manualEntryOpen ? "Hide manual paper slip" : "Or write song & artist manually"}
             </button>
           </div>
-
           ${
             runtime.manualEntryOpen
-              ? `
-            <form id="manual-slip-form" style="margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px;">
-              <input type="text" id="manual-title" class="text-input" placeholder="Song title" required />
-              <input type="text" id="manual-artist" class="text-input" placeholder="Artist" required />
-              <button type="submit" class="btn-secondary">Drop in pot</button>
-            </form>`
+              ? `<form id="manual-slip-form" style="margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px;">
+                  <input type="text" id="manual-title" class="text-input" placeholder="Song title" required />
+                  <input type="text" id="manual-artist" class="text-input" placeholder="Artist" required />
+                  <button type="submit" class="btn-secondary">Drop in pot</button>
+                </form>`
               : ""
           }`
             : ""
@@ -1879,7 +2031,7 @@ function renderCollect() {
                     )
                     .join("")}
                 </ul>`
-              : `<p class="small-note" style="margin-top: 8px;">Nothing dropped yet. Pick a song above.</p>`
+              : `<p class="small-note" style="margin-top: 8px;">Nothing dropped yet.</p>`
           }
         </div>
       </div>
@@ -1888,17 +2040,9 @@ function renderCollect() {
         ${renderPotVisualHtml(state.slips.length)}
         <div>
           <div class="pot-count-readout">${state.slips.length} ${state.slips.length === 1 ? "slip" : "slips"} in the pot</div>
-          <p class="small-note" style="margin-top: 6px;">Other players cannot see your screen.</p>
         </div>
-
         <button type="button" class="btn-primary btn-block" id="btn-finish-player-slips" ${mySlips.length === 0 ? "disabled" : ""}>
-          ${
-            isLastPlayer
-              ? isMrWhiteVariant
-                ? "Start Music Mr. White round"
-                : "Seal & shuffle the pot"
-              : `Next player: ${esc(state.players[state.collectPlayerIndex + 1].name)}`
-          }
+          ${isLastPlayer ? "Seal & shuffle the pot" : `Next player: ${esc(state.players[state.collectPlayerIndex + 1].name)}`}
         </button>
       </aside>
     </section>
@@ -1918,7 +2062,7 @@ function renderCollect() {
     runtime.searchQuery = "";
     runtime.manualEntryOpen = false;
     if (isLastPlayer) {
-      finalizeAndShufflePot(state, { preserveScores: isMrWhiteVariant && state.mrWhite.roundNumber > 1 });
+      finalizeAndShufflePot(state, { preserveScores: isMrWhiteTheme && state.mrWhite.roundNumber > 1 });
       playPaperDraw();
     } else {
       state.collectPlayerIndex += 1;
@@ -1929,22 +2073,15 @@ function renderCollect() {
 }
 
 function renderSearchResultsHtml() {
-  if (runtime.searchLoading) {
-    return `<p class="small-note" style="margin-top: 10px;">Looking up tracks...</p>`;
-  }
+  if (runtime.searchLoading) return `<p class="small-note" style="margin-top: 10px;">Looking up tracks...</p>`;
   if (runtime.searchResults.length === 0) return "";
-
   return `
     <div class="search-results">
       ${runtime.searchResults
         .map(
           (t, idx) => `
         <button type="button" class="search-result-btn" data-pick-track="${idx}">
-          ${
-            t.artwork
-              ? `<img class="search-thumb" src="${esc(t.artwork)}" alt="" />`
-              : `<span class="search-thumb" aria-hidden="true"></span>`
-          }
+          ${t.artwork ? `<img class="search-thumb" src="${esc(t.artwork)}" alt="" />` : `<span class="search-thumb" aria-hidden="true"></span>`}
           <span class="search-info">
             <span class="search-title">${esc(t.title)}</span>
             <span class="search-artist">${esc(t.artist)}${t.releaseYear ? ` · ${t.releaseYear}` : ""}</span>
@@ -1987,8 +2124,7 @@ function wireSongEntryListeners(playerId, onAdded) {
 
   dom.main.querySelectorAll("[data-pick-track]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.pickTrack);
-      const track = runtime.searchResults[idx];
+      const track = runtime.searchResults[Number(btn.dataset.pickTrack)];
       if (!track) return;
       const res = addSlipToPot(state, playerId, track);
       if (!res.ok) {
@@ -2005,16 +2141,15 @@ function wireSongEntryListeners(playerId, onAdded) {
   document.getElementById("btn-toggle-manual")?.addEventListener("click", () => {
     runtime.manualEntryOpen = !runtime.manualEntryOpen;
     render();
-    if (runtime.manualEntryOpen) {
-      document.getElementById("manual-title")?.focus();
-    }
+    if (runtime.manualEntryOpen) document.getElementById("manual-title")?.focus();
   });
 
   document.getElementById("manual-slip-form")?.addEventListener("submit", (e) => {
     e.preventDefault();
-    const title = document.getElementById("manual-title").value.trim();
-    const artist = document.getElementById("manual-artist").value.trim();
-    const res = addSlipToPot(state, playerId, { title, artist });
+    const res = addSlipToPot(state, playerId, {
+      title: document.getElementById("manual-title").value.trim(),
+      artist: document.getElementById("manual-artist").value.trim(),
+    });
     if (!res.ok) {
       showToast(res.error, "error");
       return;
@@ -2028,29 +2163,37 @@ function renderCollectRoomHost() {
   const pinFormatted = formatPinDisplay(state.roomCode);
   const joinUrl = buildJoinUrl(state.roomCode, runtime.serverInfo);
   const qrSvg = renderQRSvg(joinUrl, { ariaLabel: `Join Guilty Tracker PIN ${pinFormatted}` });
-  const isMrWhite = state.gameVariant === "mr_white";
+  const submitSongs = needsSongSubmission(state);
   const required = getRequiredSlipsPerPlayer(state);
-  const minPlayers = isMrWhite ? 3 : 2;
-  const rolesDealt = !isMrWhite || Boolean(state.mrWhite.mrWhiteId);
+  const minPlayers = state.gameVariant === "mr_white" ? 3 : state.gameVariant === "hitster" && state.hitsterSource === "random" ? 1 : 2;
+  const canLaunch = state.players.length >= minPlayers && (!submitSongs || state.slips.length > 0);
+
+  const headingByMode = {
+    guilty_pot: "Guilty Pot Live Lobby",
+    hitster: state.hitsterSource === "random" ? "Hitster Random Hits Lobby" : "Hitster Player Picks Lobby",
+    mr_white: "Music Mr. White Live Lobby",
+  }[state.gameVariant];
+
+  const instruction = submitSongs
+    ? `Players enter PIN <strong>${esc(pinFormatted)}</strong> (or scan the QR) and secretly drop ${required} ${required === 1 ? "song" : "songs"} from their phones.`
+    : state.gameVariant === "hitster"
+      ? `Players enter PIN <strong>${esc(pinFormatted)}</strong> to join! No song entry needed — hit Start to spin ${state.hitsterRoundCount} random hits.`
+      : `Players enter PIN <strong>${esc(pinFormatted)}</strong> to join! Once ${minPlayers}+ players are in, hit Deal secret songs to send each player their hidden song card.`;
+
+  const startBtnLabel =
+    state.gameVariant === "hitster" && state.hitsterSource === "random"
+      ? `Start Random Hitster (${state.hitsterRoundCount} songs)`
+      : state.gameVariant === "mr_white" && state.mrWhiteStyle !== "theme_bring"
+        ? "Deal secret songs to phones"
+        : state.gameVariant === "mr_white"
+          ? "Start listening round"
+          : "Seal & shuffle the pot";
 
   dom.main.innerHTML = `
     <section class="workspace-grid">
       <div class="surface-panel">
-        <h1>${isMrWhite ? "Music Mr. White Lobby" : "Join with Game PIN or QR code"}</h1>
-        <p>${
-          isMrWhite
-            ? `Have everyone join with PIN <strong>${esc(pinFormatted)}</strong>. Once at least 3 players are in, each phone privately shows either the secret music theme or <strong>MR. WHITE</strong> so everyone can pick 1 song.`
-            : `Players scan the QR code or enter PIN <strong>${esc(pinFormatted)}</strong> on their phone, then secretly drop ${required} ${required === 1 ? "song" : "songs"} into the pot.`
-        }</p>
-
-        ${
-          isMrWhite && state.players.length >= 3
-            ? `<div class="notice-banner is-success" style="margin-top: 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
-                <span>Secret roles &amp; theme are active on phones! (Hidden from host screen too so nobody peeks.)</span>
-                <button type="button" class="btn-secondary" id="btn-reroll-mrwhite" style="min-height: 34px; padding: 0 12px;">Deal new theme &amp; Mr. White</button>
-              </div>`
-            : ""
-        }
+        <h1>${esc(headingByMode)}</h1>
+        <p>${instruction}</p>
 
         <div class="section-block">
           <h2>Connected players (${state.players.length})</h2>
@@ -2060,19 +2203,21 @@ function renderCollectRoomHost() {
                   ${state.players
                     .map((p) => {
                       const count = getSlipsByPlayer(state, p.id).length;
-                      const done = count >= required;
+                      const rightText = submitSongs
+                        ? `<span class="${count >= required ? "reveal-points" : "small-note"}">${count} / ${required} slips</span>`
+                        : `<span class="reveal-points">Ready</span>`;
                       return `
                       <li class="leaderboard-row">
                         <div class="player-identity">
                           <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
                           <span class="player-name">${esc(p.name)}</span>
                         </div>
-                        <span class="${done ? "reveal-points" : "small-note"}">${count} / ${required} slips</span>
+                        ${rightText}
                       </li>`;
                     })
                     .join("")}
                 </ul>`
-              : `<p class="small-note" style="margin-top: 8px;">Waiting for players to enter PIN ${esc(pinFormatted)}...</p>`
+              : `<p class="small-note" style="margin-top: 8px;">Waiting for players to enter Game PIN ${esc(pinFormatted)}...</p>`
           }
         </div>
       </div>
@@ -2087,21 +2232,14 @@ function renderCollectRoomHost() {
         <div class="qr-large">${qrSvg}</div>
         <p class="small-note" style="word-break: break-all;">${esc(joinUrl)}</p>
 
-        <p class="small-note">${state.slips.length} secret ${state.slips.length === 1 ? "slip" : "slips"} in the pot so far.</p>
+        ${submitSongs ? `<p class="small-note">${state.slips.length} secret ${state.slips.length === 1 ? "slip" : "slips"} in the pot.</p>` : ""}
 
-        <button type="button" class="btn-primary btn-block" id="btn-seal-room-pot" ${state.players.length < minPlayers || state.slips.length === 0 || !rolesDealt ? "disabled" : ""}>
-          ${isMrWhite ? "Start listening round" : "Seal & shuffle the pot"}
+        <button type="button" class="btn-primary btn-block" id="btn-seal-room-pot" ${canLaunch ? "" : "disabled"}>
+          ${esc(startBtnLabel)}
         </button>
       </aside>
     </section>
   `;
-
-  document.getElementById("btn-reroll-mrwhite")?.addEventListener("click", () => {
-    state.slips = [];
-    assignMrWhiteRoles(state);
-    persistAndRender({ clearSubmissions: true });
-    showToast("Dealt a fresh secret theme and new Mr. White to all phones!", "success");
-  });
 
   document.getElementById("btn-copy-pin")?.addEventListener("click", async () => {
     try {
@@ -2113,7 +2251,27 @@ function renderCollectRoomHost() {
   });
 
   document.getElementById("btn-seal-room-pot")?.addEventListener("click", () => {
-    const res = finalizeAndShufflePot(state, { preserveScores: isMrWhite && state.mrWhite.roundNumber > 1 });
+    if (state.gameVariant === "hitster" && state.hitsterSource === "random") {
+      populateRandomHitsterDeck(state);
+      finalizeAndShufflePot(state, { skipShuffle: true });
+      playPaperDraw();
+      persistAndRender();
+      return;
+    }
+
+    if (state.gameVariant === "mr_white" && state.mrWhiteStyle !== "theme_bring") {
+      const roleRes = assignMrWhiteRoles(state);
+      if (!roleRes.ok) {
+        showToast(roleRes.error, "error");
+        return;
+      }
+      finalizeMrWhiteCardGame(state, { preserveScores: state.mrWhite.roundNumber > 1 });
+      playPaperDraw();
+      persistAndRender({ clearVotes: true });
+      return;
+    }
+
+    const res = finalizeAndShufflePot(state, { preserveScores: state.gameVariant === "mr_white" && state.mrWhite.roundNumber > 1 });
     if (!res.ok) {
       showToast(res.error, "error");
       return;
@@ -2124,23 +2282,28 @@ function renderCollectRoomHost() {
 }
 
 /* ==========================================================================
-   View 3: Pot Ready
+   View 3: Pot Ready (Guilty Pot / Hitster / Mr. White Theme Bring)
    ========================================================================== */
 
 function renderPotReady() {
+  const isHitster = state.gameVariant === "hitster";
   const isMrWhite = state.gameVariant === "mr_white";
-  const featureSummary = [];
-  if (isMrWhite) featureSummary.push("Music Mr. White");
-  if (!isMrWhite && state.hitsterMode === "year") featureSummary.push("Who & When year guess");
-  if (!isMrWhite && state.hitsterMode === "timeline") featureSummary.push("Hitster Timeline");
-  if (state.timerSeconds > 0) featureSummary.push(`${state.timerSeconds}s Fast Finger Blitz`);
-  if (state.doubleDownEnabled) featureSummary.push("Double Down chips");
 
   dom.main.innerHTML = `
     <section class="handoff-stage" style="max-width: 640px;">
       ${renderPotVisualHtml(state.potOrder.length)}
-      <h1 style="margin-top: 12px;">${isMrWhite ? "Songs are in! Time to hunt Mr. White" : "The pot is shuffled"}</h1>
-      <p>${state.potOrder.length} ${state.potOrder.length === 1 ? "song is" : "songs are"} ready for ${state.players.length} players. ${featureSummary.length ? `Active modes: ${featureSummary.join(", ")}.` : ""}</p>
+      <h1 style="margin-top: 12px;">${
+        isHitster
+          ? `${state.potOrder.length} Hitster songs ready`
+          : isMrWhite
+            ? "Songs are in! Hunt Mr. White"
+            : "The pot is shuffled"
+      }</h1>
+      <p>${
+        isHitster
+          ? `Every player starts with the Year 2000 anchor card. Listen closely and place each song ${state.hitsterStyle === "timeline" ? "on your timeline" : "on the right release year"}!`
+          : `${state.potOrder.length} ${state.potOrder.length === 1 ? "song is" : "songs are"} ready for ${state.players.length} players.`
+      }</p>
 
       ${
         runtime.spotifyConnected
@@ -2160,21 +2323,15 @@ function renderPotReady() {
 
       <div style="display: flex; flex-direction: column; gap: 12px; max-width: 380px; margin: 0 auto;">
         <button type="button" class="btn-primary btn-block" id="btn-begin-round-1">
-          ${isMrWhite ? "Play track 1 immediately" : "Play Round 1 immediately"}
+          Play Round 1 immediately
         </button>
 
         ${
           runtime.spotifyConnected
             ? `<button type="button" class="btn-secondary btn-block" id="btn-pre-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
-                ${
-                  runtime.playlistBusy
-                    ? "Adding all songs to Spotify..."
-                    : state.activePlaylistId
-                      ? `Add all ${state.potOrder.length} songs to "${esc(state.activePlaylistName)}" now`
-                      : "Create shuffled Spotify playlist now"
-                }
+                ${runtime.playlistBusy ? "Adding songs to Spotify..." : "Add all songs to Spotify playlist"}
               </button>`
-            : `<button type="button" class="text-btn" id="btn-connect-for-playlist">Connect Spotify for full autoplay &amp; live playlist adding</button>`
+            : `<button type="button" class="text-btn" id="btn-connect-for-playlist">Connect Spotify for full speaker autoplay &amp; playlists</button>`
         }
       </div>
     </section>
@@ -2201,7 +2358,7 @@ function renderPotReady() {
 }
 
 /* ==========================================================================
-   View 4: Round Loop Router (Classic OR Music Mr. White)
+   View 4: Round Loop Router
    ========================================================================== */
 
 function renderRound() {
@@ -2218,28 +2375,161 @@ function renderRound() {
     return;
   }
 
-  if (state.roundSubPhase === "draw") {
-    state.roundSubPhase = "playing";
-  }
-
   const pinBadgeText = state.mode === "room" && state.roomCode ? ` · PIN ${formatPinDisplay(state.roomCode)}` : "";
-
   if (state.roundSubPhase === "playing") {
     renderRoundPlaying(slip, pinBadgeText);
     return;
   }
-
   renderRoundReveal(slip);
 }
 
 /* ==========================================================================
-   Music Mr. White Round Screens (Listen -> Vote -> Reveal + Last-Chance Guess)
+   Music Mr. White Screens (2 Close Songs / Blank Mr. White / Secret Theme)
    ========================================================================== */
 
 function renderMrWhiteRound() {
   const pinBadgeText = state.mode === "room" && state.roomCode ? ` · PIN ${formatPinDisplay(state.roomCode)}` : "";
+  const isSongCardStyle = state.mrWhiteStyle !== "theme_bring";
 
-  // Stage A: Listen to each player's song one by one
+  // 1) Pass & Play: Secret Song Card Handoff (for 2 Close Songs / Blank Song)
+  if (state.roundSubPhase === "mrwhite_cards") {
+    const player = state.players[state.collectPlayerIndex];
+    if (!player) {
+      startMrWhiteDiscussion(state);
+      persistAndRender();
+      return;
+    }
+
+    const isImpostor = player.id === state.mrWhite.mrWhiteId;
+    const isLast = state.collectPlayerIndex >= state.players.length - 1;
+
+    if (!state.collectPrivacyOpen) {
+      dom.main.innerHTML = `
+        <section class="handoff-stage">
+          <p class="small-note">Music Mr. White · Round ${state.mrWhite.roundNumber}</p>
+          <div class="handoff-avatar" style="background-color: ${esc(player.color)}">${esc(getInitials(player.name))}</div>
+          <h1>Pass to ${esc(player.name)}</h1>
+          <p>Player ${state.collectPlayerIndex + 1} of ${state.players.length}. Look privately at your secret song card.</p>
+          <button type="button" class="btn-primary" id="btn-mrw-show-card">I'm ${esc(player.name)}, reveal my song</button>
+        </section>
+      `;
+      document.getElementById("btn-mrw-show-card").addEventListener("click", () => {
+        state.collectPrivacyOpen = true;
+        persistAndRender();
+      });
+      return;
+    }
+
+    const mySong = isImpostor ? state.mrWhite.impostorSong : state.mrWhite.civilianSong;
+    const isBlank = state.mrWhiteStyle === "blank_song" && isImpostor;
+
+    dom.main.innerHTML = `
+      <section class="handoff-stage" style="max-width: 560px;">
+        <p class="small-note">${esc(player.name)}'s secret card</p>
+        ${
+          isBlank
+            ? `<div class="mrwhite-role-card is-impostor" style="margin: 16px 0;">
+                <h1 style="font-size: var(--text-heading);">You are MR. WHITE</h1>
+                <p class="small-note" style="color: var(--text);">You have no song! Listen to everyone's clues and blend in.</p>
+              </div>`
+            : `<article class="paper-slip" style="margin: 18px 0; text-align: left;">
+                <div class="paper-slip-top">
+                  <div class="slip-vinyl-placeholder" aria-hidden="true"></div>
+                  <div class="slip-meta">
+                    <div class="slip-title">${esc(mySong?.title || "Secret Song")}</div>
+                    <div class="slip-artist">${esc(mySong?.artist || "")}</div>
+                  </div>
+                </div>
+              </article>
+              <p class="small-note" style="margin: 0 auto 20px;">Memorize this song, then give subtle clues about its vibe, lyrics, artist, or era without naming it.</p>`
+        }
+        <button type="button" class="btn-primary btn-block" id="btn-mrw-hide-card">
+          ${isLast ? "Hide & start clue discussion" : `Hide & pass to ${esc(state.players[state.collectPlayerIndex + 1].name)}`}
+        </button>
+      </section>
+    `;
+
+    document.getElementById("btn-mrw-hide-card").addEventListener("click", () => {
+      state.collectPrivacyOpen = false;
+      if (isLast) {
+        startMrWhiteDiscussion(state);
+      } else {
+        state.collectPlayerIndex += 1;
+      }
+      persistAndRender();
+    });
+    return;
+  }
+
+  // 2) Discussion & Clue Speaking Order (2 Close Songs / Blank Mr. White)
+  if (state.roundSubPhase === "mrwhite_discuss") {
+    const order = (state.mrWhite.speakingOrder || []).map((id) => getPlayerById(state, id)).filter(Boolean);
+    dom.main.innerHTML = `
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap;">
+        <p class="small-note" style="margin: 0;">Music Mr. White · Round ${state.mrWhite.roundNumber} (${state.mrWhiteStyle === "song_pair" ? "2 Close Songs" : "Blank Mr. White"})${esc(pinBadgeText)}</p>
+        <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
+      </div>
+
+      <section class="workspace-grid">
+        <div class="surface-panel">
+          <h1>Give clues about your secret song</h1>
+          <p>${
+            state.mode === "room"
+              ? "Every phone now shows a secret song (except Mr. White, who got a close twin song or blank card). Go down the speaking order below and give 1 clue without naming the title!"
+              : "Go down the speaking order below: each person gives 1 clue about their song's artist, vibe, lyrics, or era without saying the title!"
+          }</p>
+
+          <div class="section-block">
+            <h2>Speaking order</h2>
+            <ol class="clue-order-list">
+              ${order
+                .map(
+                  (p, i) => `
+                <li class="leaderboard-row">
+                  <div class="player-identity">
+                    <span class="leaderboard-rank">${i + 1}</span>
+                    <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
+                    <span class="player-name">${esc(p.name)}</span>
+                  </div>
+                  <span class="small-note">Give 1 clue</span>
+                </li>`
+                )
+                .join("")}
+            </ol>
+          </div>
+        </div>
+
+        <aside class="surface-panel pot-stage">
+          <div class="pot-count-readout">Who sounds suspicious?</div>
+          <p class="small-note">Once everyone has given 1 or 2 rounds of clues, open the vote to unmask Mr. White!</p>
+          <button type="button" class="btn-primary btn-block" id="btn-mrw-open-vote">
+            Start Mr. White vote
+          </button>
+          <button type="button" class="text-btn" id="btn-mrw-redeem-pair">Deal a different song pair</button>
+        </aside>
+      </section>
+    `;
+
+    document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+    document.getElementById("btn-mrw-open-vote").addEventListener("click", () => {
+      startMrWhiteVoting(state);
+      runtime.blitzEndBeepedFor = null;
+      persistAndRender({ clearVotes: true });
+    });
+    document.getElementById("btn-mrw-redeem-pair").addEventListener("click", () => {
+      assignMrWhiteRoles(state);
+      if (state.mode === "pass") {
+        state.roundSubPhase = "mrwhite_cards";
+        state.collectPlayerIndex = 0;
+        state.collectPrivacyOpen = false;
+      }
+      persistAndRender({ clearVotes: true });
+      showToast("Dealt a fresh secret song pair!", "success");
+    });
+    return;
+  }
+
+  // 3) Theme-Bring Listening Stage (for Secret Theme sub-variant)
   if (state.roundSubPhase === "mrwhite_listen") {
     const slip = getCurrentSlip(state);
     const submitter = slip ? getPlayerById(state, slip.playerId) : null;
@@ -2257,11 +2547,7 @@ function renderMrWhiteRound() {
         <div class="surface-panel playback-deck">
           <article class="paper-slip">
             <div class="paper-slip-top">
-              ${
-                slip?.artwork
-                  ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />`
-                  : `<div class="slip-vinyl-placeholder is-spinning" aria-hidden="true"></div>`
-              }
+              ${slip?.artwork ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />` : `<div class="slip-vinyl-placeholder is-spinning" aria-hidden="true"></div>`}
               <div class="slip-meta">
                 <h1 class="slip-title" style="font-size: var(--text-heading);">${esc(slip?.title || "Track")}</h1>
                 <div class="slip-artist">${esc(slip?.artist || "")}</div>
@@ -2276,20 +2562,13 @@ function renderMrWhiteRound() {
             </div>
           </article>
 
-          ${
-            slip?.previewUrl
-              ? `<div>
-                  <p class="small-note" style="margin-bottom: 6px;">Now playing preview (auto-started)</p>
-                  <audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>
-                </div>`
-              : ""
-          }
+          ${slip?.previewUrl ? `<audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>` : ""}
 
           <div class="hitster-qr-box">
             <div class="qr-frame">${qrSvg}</div>
             <div style="flex: 1; min-width: 0;">
-              <h3>Listen closely for the impostor</h3>
-              <p class="small-note" style="margin-bottom: 10px;">Does ${esc(submitter?.name || "this player")}'s song match the secret club theme, or are they bluffing as Mr. White?</p>
+              <h3>Does this match the secret theme?</h3>
+              <p class="small-note" style="margin-bottom: 10px;">Listen closely to spot who is bluffing.</p>
               <div class="qr-actions">
                 <a class="btn-secondary" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Open in Spotify</a>
               </div>
@@ -2298,33 +2577,29 @@ function renderMrWhiteRound() {
         </div>
 
         <aside class="surface-panel">
-          <h2>Tracks played this round</h2>
+          <h2>Tracks played</h2>
           <ul class="reveal-list" style="margin-bottom: 20px;">
             ${state.potOrder
               .map((sid, idx) => {
                 const s = state.slips.find((x) => x.id === sid);
                 const owner = s ? getPlayerById(state, s.playerId) : null;
-                const played = idx <= state.mrWhite.listenIndex;
                 return `
                 <li class="reveal-row ${idx === state.mrWhite.listenIndex ? "is-correct" : ""}">
                   <div class="player-identity">
                     <span class="player-avatar" style="background-color: ${esc(owner?.color || "#666")}">${esc(getInitials(owner?.name || "?"))}</span>
                     <div>
                       <div class="player-name">${esc(owner?.name || "Player")}</div>
-                      <div class="small-note">${played && s ? `${esc(s.title)} · ${esc(s.artist)}` : "Coming up next..."}</div>
+                      <div class="small-note">${idx <= state.mrWhite.listenIndex && s ? `${esc(s.title)} · ${esc(s.artist)}` : "Coming up..."}</div>
                     </div>
                   </div>
                 </li>`;
               })
               .join("")}
           </ul>
-
-          <div style="display: flex; flex-direction: column; gap: 10px;">
-            <button type="button" class="btn-primary btn-block" id="btn-mrwhite-next-track">
-              ${isLastTrack ? "Start Mr. White vote" : `Play next song (${state.mrWhite.listenIndex + 2} of ${state.potOrder.length})`}
-            </button>
-            ${!isLastTrack ? `<button type="button" class="text-btn" id="btn-mrwhite-skip-to-vote">Skip ahead to vote</button>` : ""}
-          </div>
+          <button type="button" class="btn-primary btn-block" id="btn-mrwhite-next-track">
+            ${isLastTrack ? "Start Mr. White vote" : `Play next song (${state.mrWhite.listenIndex + 2} of ${state.potOrder.length})`}
+          </button>
+          ${!isLastTrack ? `<button type="button" class="text-btn btn-block" id="btn-mrwhite-skip-to-vote" style="margin-top: 8px;">Skip ahead to vote</button>` : ""}
         </aside>
       </section>
     `;
@@ -2336,9 +2611,7 @@ function renderMrWhiteRound() {
       playPaperDraw();
       runtime.blitzEndBeepedFor = null;
       persistAndRender({ clearVotes: !more });
-      if (more) {
-        autoPlayAndTrackSlip(getCurrentSlip(state));
-      }
+      if (more) autoPlayAndTrackSlip(getCurrentSlip(state));
     });
     document.getElementById("btn-mrwhite-skip-to-vote")?.addEventListener("click", () => {
       stopPreviewAudio();
@@ -2349,62 +2622,37 @@ function renderMrWhiteRound() {
     return;
   }
 
-  // Stage B: Accusation Vote ("Who is Mr. White?")
+  // 4) Accusation Vote ("Who is Mr. White?")
   if (state.roundSubPhase === "mrwhite_vote") {
     const votedCount = Object.keys(state.currentVotes).length;
     dom.main.innerHTML = `
-      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap;">
-        <p class="small-note" style="margin: 0;">Music Mr. White · Round ${state.mrWhite.roundNumber} Accusation${esc(pinBadgeText)}</p>
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
+        <p class="small-note" style="margin: 0;">Music Mr. White · Round ${state.mrWhite.roundNumber} Vote${esc(pinBadgeText)}</p>
         <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
       </div>
 
       ${renderBlitzBarHtml(state.timerSeconds, state.roundStartedAt)}
 
-      <section class="workspace-grid">
-        <div class="surface-panel">
-          <h2>Round tracks recap</h2>
-          <p class="small-note">Compare everyone's song pick to spot who didn't know the secret theme.</p>
-          <ul class="reveal-list">
-            ${state.potOrder
-              .map((sid) => {
-                const s = state.slips.find((x) => x.id === sid);
-                const owner = s ? getPlayerById(state, s.playerId) : null;
-                return `
-                <li class="reveal-row">
-                  <div class="player-identity">
-                    <span class="player-avatar" style="background-color: ${esc(owner?.color || "#666")}">${esc(getInitials(owner?.name || "?"))}</span>
-                    <div>
-                      <div class="player-name">${esc(owner?.name || "Player")}</div>
-                      <div class="small-note">${esc(s?.title || "")} · ${esc(s?.artist || "")}</div>
-                    </div>
-                  </div>
-                </li>`;
-              })
-              .join("")}
-          </ul>
+      <section class="surface-panel" style="max-width: 680px; margin: 0 auto;">
+        <div class="voting-header">
+          <div>
+            <h2>Who is Mr. White?</h2>
+            <p class="small-note">${votedCount} of ${state.players.length} votes locked in</p>
+          </div>
         </div>
 
-        <div class="surface-panel">
-          <div class="voting-header">
-            <div>
-              <h2>Who is Mr. White?</h2>
-              <p class="small-note">${votedCount} of ${state.players.length} votes locked in</p>
-            </div>
-          </div>
+        ${renderVotingAreaHtml(null, { promptQuestion: "Who is Mr. White?", forceWhoOnly: true })}
 
-          ${renderVotingAreaHtml(null, { promptQuestion: "Who is Mr. White?", hideHitster: true })}
-
-          <div style="margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);">
-            <button type="button" class="btn-primary btn-block" id="btn-mrwhite-reveal" ${votedCount === 0 ? "disabled" : ""}>
-              Unmask the accused player
-            </button>
-          </div>
+        <div style="margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);">
+          <button type="button" class="btn-primary btn-block" id="btn-mrwhite-reveal" ${votedCount === 0 ? "disabled" : ""}>
+            Unmask the accused player
+          </button>
         </div>
       </section>
     `;
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
-    wireVotingListeners(null);
+    wireVotingListeners();
     document.getElementById("btn-mrwhite-reveal").addEventListener("click", () => {
       revealMrWhiteVote(state);
       playRevealChord();
@@ -2413,12 +2661,14 @@ function renderMrWhiteRound() {
     return;
   }
 
-  // Stage C: Reveal + Last-Chance Theme Guess
+  // 5) Mr. White Reveal + Last-Chance Guess + Play Both Songs!
   const accused = getPlayerById(state, state.mrWhite.accusedId);
   const mrWhitePlayer = getPlayerById(state, state.mrWhite.mrWhiteId);
   const caught = state.mrWhite.caughtMrWhite;
   const resolved = state.mrWhite.themeGuessResolved;
   const board = getSortedLeaderboard(state);
+  const civSong = state.mrWhite.civilianSong;
+  const impSong = state.mrWhite.impostorSong;
 
   dom.main.innerHTML = `
     <section class="workspace-grid">
@@ -2434,30 +2684,37 @@ function renderMrWhiteRound() {
           <p class="small-note" style="color: var(--text);">
             ${
               caught && !resolved
-                ? "Classic Mr. White rule: Mr. White gets ONE last chance to guess the secret music theme out loud!"
-                : `Secret music theme: <strong>${esc(state.mrWhite.theme)}</strong>`
+                ? `Last-chance rule: ask ${esc(mrWhitePlayer?.name)} to guess the club's secret ${isSongCardStyle ? "song" : "theme"} out loud before revealing it!`
+                : isSongCardStyle
+                  ? `Club song: <strong>${esc(civSong?.title)}</strong> (${esc(civSong?.artist)})${impSong ? ` · Mr. White's twin song: <strong>${esc(impSong.title)}</strong> (${esc(impSong.artist)})` : " · Mr. White had no song"}`
+                  : `Secret music theme: <strong>${esc(state.mrWhite.theme)}</strong>`
             }
           </p>
         </div>
 
         ${
           caught && !resolved
-            ? `<div style="display: flex; flex-direction: column; gap: 12px;">
-                <p class="small-note">Ask <strong>${esc(mrWhitePlayer?.name)}</strong> what they think the secret theme is (don't reveal it yet!).</p>
-                <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-                  <button type="button" class="btn-primary" id="btn-mrwhite-missed">Mr. White missed it (+2 to club)</button>
-                  <button type="button" class="btn-secondary" id="btn-mrwhite-guessed">Mr. White guessed the theme! (+3 to Mr. White)</button>
-                </div>
+            ? `<div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                <button type="button" class="btn-primary" id="btn-mrwhite-missed">Mr. White missed it (+2 to club)</button>
+                <button type="button" class="btn-secondary" id="btn-mrwhite-guessed">Mr. White guessed it! (+3 to Mr. White)</button>
               </div>`
             : `<div class="notice-banner ${!caught || state.mrWhite.mrWhiteGuessedTheme ? "" : "is-success"}">
                 ${
                   !caught
-                    ? `${esc(mrWhitePlayer?.name)} escaped detection and wins +3 points!`
+                    ? `${esc(mrWhitePlayer?.name)} survived and earns +3 points!`
                     : state.mrWhite.mrWhiteGuessedTheme
-                      ? `${esc(mrWhitePlayer?.name)} guessed "${esc(state.mrWhite.theme)}" and steals +3 points!`
-                      : `The club wins the round! Everyone who spotted ${esc(mrWhitePlayer?.name)} earns +2 points.`
+                      ? `${esc(mrWhitePlayer?.name)} nailed the last-chance guess and steals +3 points!`
+                      : `The club wins! Everyone who caught ${esc(mrWhitePlayer?.name)} earns +2 points.`
                 }
-              </div>`
+              </div>
+              ${
+                isSongCardStyle && civSong
+                  ? `<div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px;">
+                      <button type="button" class="btn-secondary" id="btn-play-civ-song">Play club song: ${esc(civSong.title)}</button>
+                      ${impSong ? `<button type="button" class="btn-secondary" id="btn-play-imp-song">Play twin song: ${esc(impSong.title)}</button>` : ""}
+                    </div>`
+                  : ""
+              }`
         }
       </div>
 
@@ -2496,30 +2753,32 @@ function renderMrWhiteRound() {
     playRevealChord();
     persistAndRender();
   });
-
   document.getElementById("btn-mrwhite-guessed")?.addEventListener("click", () => {
     finalizeMrWhiteScoring(state, true);
     playRevealChord();
     persistAndRender();
   });
-
+  document.getElementById("btn-play-civ-song")?.addEventListener("click", () => autoPlayAndTrackSlip(civSong));
+  document.getElementById("btn-play-imp-song")?.addEventListener("click", () => autoPlayAndTrackSlip(impSong));
   document.getElementById("btn-mrwhite-next-round")?.addEventListener("click", () => {
+    stopPreviewAudio();
     startNextMrWhiteRound(state);
     persistAndRender({ clearVotes: true, clearSubmissions: true });
   });
-
   document.getElementById("btn-mrwhite-finish")?.addEventListener("click", () => {
+    stopPreviewAudio();
     state.phase = "finished";
     persistAndRender();
   });
 }
 
 /* ==========================================================================
-   Classic Pot Playing & Reveal Screens (with Hitster + Blitz + Double Down)
+   Guilty Pot & Hitster Playing / Reveal Screens
    ========================================================================== */
 
 function renderRoundPlaying(slip, pinBadgeText) {
-  const blind = state.hideTitleUntilReveal;
+  const isHitster = state.gameVariant === "hitster";
+  const blind = state.hideTitleUntilReveal || (isHitster && state.hitsterSource === "random");
   const spotifyOpenUrl = buildSpotifyOpenUrl(slip);
   const spotifyAppLink = buildSpotifyAppDeepLink(slip);
   const spotifyEmbedUrl = buildSpotifyEmbedUrl(slip);
@@ -2527,9 +2786,15 @@ function renderRoundPlaying(slip, pinBadgeText) {
   const votedCount = Object.keys(state.currentVotes).length;
   const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
 
+  const voteTitle = isHitster
+    ? state.hitsterStyle === "timeline"
+      ? "Place this song on your timeline"
+      : "Guess the release year"
+    : "Who put this song in the pot?";
+
   dom.main.innerHTML = `
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
-      <p class="small-note" style="margin: 0;">Round ${state.roundIndex + 1} of ${state.potOrder.length} · Host DJ controls${esc(pinBadgeText)}</p>
+      <p class="small-note" style="margin: 0;">${isHitster ? "Hitster" : "Guilty Pot"} · Round ${state.roundIndex + 1} of ${state.potOrder.length}${esc(pinBadgeText)}</p>
       <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
     </div>
 
@@ -2539,14 +2804,10 @@ function renderRoundPlaying(slip, pinBadgeText) {
       <div class="surface-panel playback-deck">
         <article class="paper-slip">
           <div class="paper-slip-top">
-            ${
-              !blind && slip.artwork
-                ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />`
-                : `<div class="slip-vinyl-placeholder is-spinning" aria-hidden="true"></div>`
-            }
+            ${!blind && slip.artwork ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />` : `<div class="slip-vinyl-placeholder is-spinning" aria-hidden="true"></div>`}
             <div class="slip-meta">
               <h1 class="slip-title" style="font-size: var(--text-heading);">${esc(blind ? "Mystery track" : slip.title)}</h1>
-              <div class="slip-artist">${esc(blind ? "Listen closely, title reveals after votes" : slip.artist)}</div>
+              <div class="slip-artist">${esc(blind ? "Listen closely — title & year reveal after votes" : slip.artist)}</div>
             </div>
           </div>
         </article>
@@ -2555,30 +2816,15 @@ function renderRoundPlaying(slip, pinBadgeText) {
           runtime.spotifyConnected
             ? `
           <div class="playback-toolbar">
-            <button type="button" class="btn-primary" id="btn-spotify-play">
-              ${runtime.spotifyPlaying ? "Restart on Spotify" : "Play on Spotify"}
-            </button>
+            <button type="button" class="btn-primary" id="btn-spotify-play">${runtime.spotifyPlaying ? "Restart on Spotify" : "Play on Spotify"}</button>
             <button type="button" class="btn-secondary" id="btn-spotify-pause">Pause</button>
             <button type="button" class="btn-secondary" id="btn-instant-add-playlist" ${runtime.addingSlipToPlaylist ? "disabled" : ""}>
-              ${
-                runtime.addingSlipToPlaylist
-                  ? "Adding..."
-                  : isInPlaylist
-                    ? "In playlist"
-                    : state.activePlaylistName
-                      ? `+ Add to ${esc(state.activePlaylistName)}`
-                      : "+ Add to playlist"
-              }
+              ${runtime.addingSlipToPlaylist ? "Adding..." : isInPlaylist ? "In playlist" : "+ Add to playlist"}
             </button>
             ${
               runtime.spotifyDevices.length > 0
                 ? `<select class="select-input" id="stage-device-select" style="width: auto; flex: 1; min-width: 170px;">
-                    ${runtime.spotifyDevices
-                      .map(
-                        (d) =>
-                          `<option value="${esc(d.id)}" ${d.id === runtime.selectedDeviceId ? "selected" : ""}>${esc(d.name)}</option>`
-                      )
-                      .join("")}
+                    ${runtime.spotifyDevices.map((d) => `<option value="${esc(d.id)}" ${d.id === runtime.selectedDeviceId ? "selected" : ""}>${esc(d.name)}</option>`).join("")}
                   </select>`
                 : `<button type="button" class="text-btn" id="btn-stage-refresh-devices">Find Spotify speaker</button>`
             }
@@ -2595,17 +2841,13 @@ function renderRoundPlaying(slip, pinBadgeText) {
             : ""
         }
 
-        ${
-          spotifyEmbedUrl && !blind
-            ? `<iframe class="spotify-embed-frame" src="${esc(spotifyEmbedUrl)}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" title="Spotify player"></iframe>`
-            : ""
-        }
+        ${spotifyEmbedUrl && !blind ? `<iframe class="spotify-embed-frame" src="${esc(spotifyEmbedUrl)}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" title="Spotify player"></iframe>` : ""}
 
         <div class="hitster-qr-box">
           <div class="qr-frame">${qrSvg}</div>
           <div style="flex: 1; min-width: 0;">
             <h3>Scan or open in Spotify</h3>
-            <p class="small-note" style="margin-bottom: 12px;">Point any phone camera at the QR code just like Hitster, or launch Spotify directly on this device.</p>
+            <p class="small-note" style="margin-bottom: 12px;">Scan with any phone camera just like Hitster, or open Spotify directly on this host device.</p>
             <div class="qr-actions">
               <a class="btn-secondary" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Open in Spotify</a>
               <a class="text-btn" href="${esc(spotifyAppLink)}">Desktop app link</a>
@@ -2617,14 +2859,8 @@ function renderRoundPlaying(slip, pinBadgeText) {
       <div class="surface-panel">
         <div class="voting-header">
           <div>
-            <h2>${
-              state.hitsterMode === "timeline"
-                ? "Guess who & place on timeline"
-                : state.hitsterMode === "year"
-                  ? "Guess who & release year"
-                  : "Who put this song in the pot?"
-            }</h2>
-            <p class="small-note">${votedCount} of ${state.players.length} votes locked in</p>
+            <h2>${esc(voteTitle)}</h2>
+            <p class="small-note">${votedCount} of ${state.players.length} answers locked in</p>
           </div>
         </div>
 
@@ -2632,81 +2868,52 @@ function renderRoundPlaying(slip, pinBadgeText) {
 
         <div style="margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);">
           <button type="button" class="btn-primary btn-block" id="btn-reveal-owner" ${votedCount === 0 ? "disabled" : ""}>
-            Reveal who chose this song${state.hitsterMode !== "off" ? " & year" : ""}
+            ${isHitster ? "Reveal track & year" : "Reveal who chose this song"}
           </button>
-          <p class="small-note" style="margin-top: 8px; text-align: center;">
-            ${
-              votedCount < state.players.length
-                ? "Tip: The song's owner can also pick a decoy name as a bluff."
-                : "Every player is locked in. Ready for the reveal!"
-            }
-          </p>
         </div>
       </div>
     </section>
   `;
 
   const stageAudio = document.getElementById("stage-preview-audio");
-  if (stageAudio && runtime.previewPlayingSlipId === slip.id) {
-    runtime.previewAudioEl = stageAudio;
-  }
+  if (stageAudio && runtime.previewPlayingSlipId === slip.id) runtime.previewAudioEl = stageAudio;
 
   document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
   document.getElementById("stage-device-select")?.addEventListener("change", (e) => {
     runtime.selectedDeviceId = e.target.value;
   });
-
   document.getElementById("btn-stage-refresh-devices")?.addEventListener("click", async () => {
     await refreshSpotifyDevices();
     render();
-    showToast(
-      runtime.spotifyDevices.length
-        ? `Connected to ${runtime.spotifyDevices[0].name}.`
-        : "Open Spotify on your phone or laptop so it appears here."
-    );
   });
-
   document.getElementById("btn-spotify-play")?.addEventListener("click", async () => {
     try {
       const resolved = await resolveSlipSpotifyTrack(slip);
       if (!resolved?.spotifyUri) {
-        showToast("Could not find a Spotify track URI. Use the Open in Spotify button below.", "error");
+        showToast("Could not find a Spotify track URI.", "error");
         return;
       }
       slip.spotifyUri = resolved.spotifyUri;
-      if (resolved.spotifyId) slip.spotifyId = resolved.spotifyId;
-      if (resolved.spotifyUrl) slip.spotifyUrl = resolved.spotifyUrl;
-      if (!slip.artwork && resolved.artwork) slip.artwork = resolved.artwork;
-      if (!slip.releaseYear && resolved.releaseYear) slip.releaseYear = resolved.releaseYear;
-      saveGameState(state);
-
       await refreshSpotifyDevices();
       await playOnSpotifyDevice(resolved.spotifyUri, runtime.selectedDeviceId);
       stopPreviewAudio();
       runtime.spotifyPlaying = true;
       render();
-      showToast("Playing on Spotify.", "success");
     } catch (err) {
-      showToast(err.message || "Open Spotify on a device first (Premium required for remote play).", "error");
+      showToast(err.message || "Open Spotify on a device first.", "error");
     }
   });
-
   document.getElementById("btn-spotify-pause")?.addEventListener("click", async () => {
     stopPreviewAudio();
     try {
       await pauseOnSpotifyDevice(runtime.selectedDeviceId);
       runtime.spotifyPlaying = false;
       render();
-    } catch (err) {
-      showToast(err.message || "Could not pause Spotify.", "error");
-    }
+    } catch {}
   });
+  document.getElementById("btn-instant-add-playlist")?.addEventListener("click", () => addSlipImmediatelyToPlaylist(slip));
 
-  document.getElementById("btn-instant-add-playlist")?.addEventListener("click", () => {
-    addSlipImmediatelyToPlaylist(slip);
-  });
-
-  wireVotingListeners(slip);
+  wireVotingListeners();
 
   document.getElementById("btn-reveal-owner")?.addEventListener("click", () => {
     revealCurrentRound(state);
@@ -2715,114 +2922,15 @@ function renderRoundPlaying(slip, pinBadgeText) {
   });
 }
 
-function renderVotingAreaHtml(slip, { promptQuestion = "Who chose this song?", hideHitster = false } = {}) {
-  const showHitster = !hideHitster && state.hitsterMode !== "off";
+function renderVotingAreaHtml(slip, { forceWhoOnly = false } = {}) {
+  const isHitster = !forceWhoOnly && state.gameVariant === "hitster";
+  const showWhoSelect = forceWhoOnly || !isHitsterOnlyRound(state);
+  const showYearInput = isHitster && state.hitsterStyle === "year";
+  const showTimelineSelect = isHitster && state.hitsterStyle === "timeline";
 
-  // Secret Pass-Around Mode (Single device)
-  if (state.mode === "pass" && state.votingStyle === "secret") {
-    const voter = state.players[state.secretVoterIndex];
-    if (!voter) {
-      return `
-        <div class="notice-banner is-success">
-          All ${state.players.length} secret votes are sealed. Hit reveal whenever the table is ready!
-        </div>
-      `;
-    }
-
-    if (!state.secretVoterOpen) {
-      return `
-        <div style="text-align: center; padding: 20px 8px;">
-          <div class="handoff-avatar" style="background-color: ${esc(voter.color)}">${esc(getInitials(voter.name))}</div>
-          <h3>${esc(voter.name)}'s turn to vote</h3>
-          <p class="small-note" style="margin: 6px auto 16px;">Voter ${state.secretVoterIndex + 1} of ${state.players.length}</p>
-          <button type="button" class="btn-secondary" id="btn-open-secret-vote">I'm ${esc(voter.name)}, show choices</button>
-        </div>
-      `;
-    }
-
-    const isOwner = slip && voter.id === slip.playerId;
-    const chipsLeft = state.doubleDownChips[voter.id] ?? 0;
-    const draft = runtime.secretVoteDraft;
-    const timeline = state.timelines[voter.id] || createStarterTimeline();
-    const slots = getTimelineSlots(timeline);
-
-    return `
-      <div>
-        <h3>${esc(voter.name)}, ${esc(promptQuestion)}</h3>
-        ${
-          isOwner
-            ? `<p class="small-note" style="margin-top: 4px; color: var(--accent);">This is your song. Pick anyone as a bluff so nobody suspects you.</p>`
-            : `<p class="small-note" style="margin-top: 4px;">Pick a player${showHitster ? (state.hitsterMode === "timeline" ? " and place the song on your timeline" : " and guess the release year") : ""}.</p>`
-        }
-        <div class="suspect-grid">
-          ${state.players
-            .map(
-              (suspect) => `
-            <button type="button" class="suspect-btn ${draft.guessedPlayerId === suspect.id ? "is-selected" : ""}" data-secret-pick="${esc(suspect.id)}">
-              <span class="player-avatar" style="background-color: ${esc(suspect.color)}">${esc(getInitials(suspect.name))}</span>
-              <span class="player-name">${esc(suspect.name)}</span>
-            </button>`
-            )
-            .join("")}
-        </div>
-
-        ${
-          state.doubleDownEnabled && !isOwner
-            ? `<div style="margin-top: 14px;">
-                <button type="button" class="double-down-btn ${draft.doubleDown ? "is-armed" : ""}" id="btn-secret-doubledown" ${chipsLeft <= 0 ? "disabled" : ""}>
-                  ${draft.doubleDown ? "Double Down ARMED (+2 / -1)" : `Double Down (${chipsLeft} left)`}
-                </button>
-              </div>`
-            : ""
-        }
-
-        ${
-          showHitster && state.hitsterMode === "year"
-            ? `<div class="hitster-panel">
-                <h3>Release year guess (+2 exact, +1 within 3 yrs)</h3>
-                <div class="year-slider-row">
-                  <input type="range" class="year-range" id="secret-year-slider" min="1960" max="2026" value="${esc(draft.yearGuess || 2000)}" />
-                  <span class="year-readout" id="secret-year-readout">${esc(draft.yearGuess || 2000)}</span>
-                </div>
-              </div>`
-            : ""
-        }
-
-        ${
-          showHitster && state.hitsterMode === "timeline"
-            ? `<div class="hitster-panel">
-                <h3>Place on your Hitster timeline (+2 pts)</h3>
-                <div class="timeline-strip">
-                  ${slots
-                    .map((slot, idx) => {
-                      const cardHtml =
-                        idx < timeline.length
-                          ? `<div class="timeline-card"><span class="timeline-card-year">${timeline[idx].year}</span><span class="timeline-card-title">${esc(timeline[idx].title)}</span></div>`
-                          : "";
-                      return `
-                        <button type="button" class="timeline-slot-btn ${draft.timelineSlot === slot.index ? "is-selected" : ""}" data-secret-slot="${slot.index}">+ ${esc(slot.label)}</button>
-                        ${cardHtml}
-                      `;
-                    })
-                    .join("")}
-                </div>
-              </div>`
-            : ""
-        }
-
-        <div style="margin-top: 16px;">
-          <button type="button" class="btn-primary btn-block" id="btn-lock-secret-vote" ${draft.guessedPlayerId ? "" : "disabled"}>
-            Lock in ${esc(voter.name)}'s vote
-          </button>
-        </div>
-      </div>
-    `;
-  }
-
-  // Quick Table Mode & Phone Room Host Overview
   const intro =
     state.mode === "room"
-      ? `<p class="small-note" style="margin-bottom: 12px;">Players are voting on their phones right now${state.doubleDownEnabled ? " (including Double Down)" : ""}${showHitster ? (state.hitsterMode === "timeline" ? " and placing cards on their Hitster timeline" : " and guessing the release year") : ""}.</p>`
+      ? `<p class="small-note" style="margin-bottom: 12px;">Players are locking in answers on their phones right now. You can also enter an answer here if needed.</p>`
       : "";
 
   return `
@@ -2831,13 +2939,14 @@ function renderVotingAreaHtml(slip, { promptQuestion = "Who chose this song?", h
       ${state.players
         .map((voter) => {
           const meta = state.currentVoteMeta[voter.id] || {};
-          const picked = state.currentVotes[voter.id] || "";
+          const picked = meta.guessedPlayerId || (state.currentVotes[voter.id] !== "hitster_locked" ? state.currentVotes[voter.id] : "") || "";
+          const locked = Boolean(state.currentVotes[voter.id]);
           const chipsLeft = state.doubleDownChips[voter.id] ?? 0;
           const tl = state.timelines[voter.id] || createStarterTimeline();
           const slots = getTimelineSlots(tl);
 
           return `
-          <div class="voter-row-stack ${picked ? "is-voted" : ""}">
+          <div class="voter-row-stack ${locked ? "is-voted" : ""}">
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
               <div class="player-identity">
                 <span class="player-avatar" style="background-color: ${esc(voter.color)}">${esc(getInitials(voter.name))}</span>
@@ -2853,31 +2962,29 @@ function renderVotingAreaHtml(slip, { promptQuestion = "Who chose this song?", h
             </div>
 
             <div class="voter-controls-inline">
-              <select class="select-input" data-table-voter="${esc(voter.id)}" aria-label="${esc(voter.name)}'s guess">
-                <option value="">${state.mode === "room" ? (picked ? "Voted on phone" : "Waiting for phone...") : "Choose suspect..."}</option>
-                ${state.players
-                  .map(
-                    (suspect) =>
-                      `<option value="${esc(suspect.id)}" ${picked === suspect.id ? "selected" : ""}>${esc(suspect.name)}</option>`
-                  )
-                  .join("")}
-              </select>
-
               ${
-                showHitster && state.hitsterMode === "year"
-                  ? `<input type="number" class="text-input" data-table-year="${esc(voter.id)}" min="1950" max="2026" placeholder="Year" value="${meta.yearGuess ?? ""}" style="width: 96px; min-height: 38px;" aria-label="${esc(voter.name)}'s year guess" />`
+                showWhoSelect
+                  ? `<select class="select-input" data-table-voter="${esc(voter.id)}" aria-label="${esc(voter.name)}'s guess">
+                      <option value="">${state.mode === "room" ? (picked ? "Voted on phone" : "Waiting for phone...") : "Choose player..."}</option>
+                      ${state.players
+                        .map((suspect) => `<option value="${esc(suspect.id)}" ${picked === suspect.id ? "selected" : ""}>${esc(suspect.name)}</option>`)
+                        .join("")}
+                    </select>`
                   : ""
               }
 
               ${
-                showHitster && state.hitsterMode === "timeline"
+                showYearInput
+                  ? `<input type="number" class="text-input" data-table-year="${esc(voter.id)}" min="1950" max="2026" placeholder="Release year" value="${meta.yearGuess ?? ""}" style="width: 120px; min-height: 38px;" aria-label="${esc(voter.name)}'s year guess" />`
+                  : ""
+              }
+
+              ${
+                showTimelineSelect
                   ? `<select class="select-input" data-table-slot="${esc(voter.id)}" aria-label="${esc(voter.name)}'s timeline slot">
-                      <option value="">Timeline slot...</option>
+                      <option value="">Place on timeline (${tl.length} ${tl.length === 1 ? "card" : "cards"})...</option>
                       ${slots
-                        .map(
-                          (slot) =>
-                            `<option value="${slot.index}" ${meta.timelineSlot === slot.index ? "selected" : ""}>${esc(slot.label)}</option>`
-                        )
+                        .map((slot) => `<option value="${slot.index}" ${meta.timelineSlot === slot.index ? "selected" : ""}>${esc(slot.label)}</option>`)
                         .join("")}
                     </select>`
                   : ""
@@ -2894,9 +3001,8 @@ function wireVotingListeners() {
   dom.main.querySelectorAll("[data-table-voter]").forEach((sel) => {
     sel.addEventListener("change", (e) => {
       const voterId = sel.dataset.tableVoter;
-      const guessedId = e.target.value;
-      if (guessedId) {
-        castVote(state, voterId, { guessedPlayerId: guessedId });
+      if (e.target.value) {
+        castVote(state, voterId, { guessedPlayerId: e.target.value });
         playVoteLock();
       } else {
         clearVote(state, voterId);
@@ -2919,6 +3025,7 @@ function wireVotingListeners() {
       const voterId = inp.dataset.tableYear;
       const val = e.target.value.trim();
       castVote(state, voterId, { yearGuess: val ? Number(val) : null });
+      playVoteLock();
       persistAndRender();
     });
   });
@@ -2928,60 +3035,16 @@ function wireVotingListeners() {
       const voterId = sel.dataset.tableSlot;
       const val = e.target.value;
       castVote(state, voterId, { timelineSlot: val !== "" ? Number(val) : null });
+      playVoteLock();
       persistAndRender();
     });
-  });
-
-  // Secret pass-around voting listeners
-  document.getElementById("btn-open-secret-vote")?.addEventListener("click", () => {
-    state.secretVoterOpen = true;
-    runtime.secretVoteDraft = { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, doubleDown: false };
-    persistAndRender();
-  });
-
-  dom.main.querySelectorAll("[data-secret-pick]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      runtime.secretVoteDraft.guessedPlayerId = btn.dataset.secretPick;
-      render();
-    });
-  });
-
-  document.getElementById("btn-secret-doubledown")?.addEventListener("click", () => {
-    runtime.secretVoteDraft.doubleDown = !runtime.secretVoteDraft.doubleDown;
-    render();
-  });
-
-  const secretSlider = document.getElementById("secret-year-slider");
-  if (secretSlider) {
-    secretSlider.addEventListener("input", (e) => {
-      runtime.secretVoteDraft.yearGuess = Number(e.target.value);
-      const out = document.getElementById("secret-year-readout");
-      if (out) out.textContent = e.target.value;
-    });
-  }
-
-  dom.main.querySelectorAll("[data-secret-slot]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      runtime.secretVoteDraft.timelineSlot = Number(btn.dataset.secretSlot);
-      render();
-    });
-  });
-
-  document.getElementById("btn-lock-secret-vote")?.addEventListener("click", () => {
-    const voter = state.players[state.secretVoterIndex];
-    if (!voter || !runtime.secretVoteDraft.guessedPlayerId) return;
-    castVote(state, voter.id, { ...runtime.secretVoteDraft });
-    playVoteLock();
-    state.secretVoterIndex += 1;
-    state.secretVoterOpen = false;
-    runtime.secretVoteDraft = { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, doubleDown: false };
-    persistAndRender();
   });
 }
 
 function renderRoundReveal(slip) {
   const latest = state.roundHistory[state.roundHistory.length - 1];
-  const owner = getPlayerById(state, slip.playerId);
+  const isHitster = state.gameVariant === "hitster";
+  const owner = slip.playerId ? getPlayerById(state, slip.playerId) : null;
   const board = getSortedLeaderboard(state);
   const hasMoreRounds = state.roundIndex + 1 < state.potOrder.length;
   const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
@@ -2991,22 +3054,21 @@ function renderRoundReveal(slip) {
       <div class="surface-panel">
         <article class="paper-slip">
           <div class="paper-slip-top">
-            ${
-              slip.artwork
-                ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />`
-                : `<div class="slip-vinyl-placeholder" aria-hidden="true"></div>`
-            }
+            ${slip.artwork ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />` : `<div class="slip-vinyl-placeholder" aria-hidden="true"></div>`}
             <div class="slip-meta">
               <h1 class="slip-title" style="font-size: var(--text-heading);">${esc(slip.title)}</h1>
-              <div class="slip-artist">${esc(slip.artist)}${slip.releaseYear ? ` · Released ${slip.releaseYear}` : ""}</div>
+              <div class="slip-artist">${esc(slip.artist)}</div>
             </div>
           </div>
 
           <div class="slip-owner-reveal">
-            <span class="slip-owner-label">Put in the pot by</span>
+            <span class="slip-owner-label">${isHitster ? "Release year" : "Put in the pot by"}</span>
             <span class="slip-owner-name">
-              <span class="player-avatar" style="background-color: ${esc(owner?.color || "#1ED760")}">${esc(getInitials(owner?.name || "?"))}</span>
-              ${esc(owner?.name || "Unknown")}
+              ${
+                isHitster
+                  ? `${esc(slip.releaseYear || "Unknown")}${owner ? ` · by ${esc(owner.name)}` : ""}`
+                  : `<span class="player-avatar" style="background-color: ${esc(owner?.color || "#1ED760")}">${esc(getInitials(owner?.name || "?"))}</span>${esc(owner?.name || "Unknown")}`
+              }
             </span>
           </div>
         </article>
@@ -3014,9 +3076,9 @@ function renderRoundReveal(slip) {
         ${
           runtime.spotifyConnected
             ? `<div style="margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
-                <span class="small-note">${isInPlaylist ? `Saved in ${esc(state.activePlaylistName || "Spotify playlist")}` : "Want to keep this track?"}</span>
+                <span class="small-note">${isInPlaylist ? `Saved in ${esc(state.activePlaylistName || "Spotify playlist")}` : "Keep this track in your playlist?"}</span>
                 <button type="button" class="btn-secondary" id="btn-reveal-add-playlist" style="min-height: 36px; padding: 0 14px;" ${runtime.addingSlipToPlaylist || isInPlaylist ? "disabled" : ""}>
-                  ${isInPlaylist ? "In playlist" : runtime.addingSlipToPlaylist ? "Adding..." : "+ Add to playlist"}
+                  ${isInPlaylist ? "In playlist" : "+ Add to playlist"}
                 </button>
               </div>`
             : ""
@@ -3024,34 +3086,35 @@ function renderRoundReveal(slip) {
 
         ${
           latest?.sneakyAwarded
-            ? `<div class="notice-banner is-success" style="margin-top: 16px; margin-bottom: 0;">
-                Sneaky pick! Nobody guessed ${esc(owner?.name)}, so they earn +1 bonus point.
-              </div>`
+            ? `<div class="notice-banner is-success" style="margin-top: 16px; margin-bottom: 0;">Sneaky pick! Nobody guessed ${esc(owner?.name)}, so they earn +1 bonus point.</div>`
             : ""
         }
 
         <div class="section-block">
-          <h2>Round breakdown</h2>
+          <h2>Round results</h2>
           <ul class="reveal-list">
             ${(latest?.voteBreakdown || [])
               .map((entry) => {
                 const voter = getPlayerById(state, entry.voterId);
                 const guessed = entry.guessedId ? getPlayerById(state, entry.guessedId) : null;
                 const notes = [];
-                if (entry.isOwner) {
-                  notes.push(latest.sneakyAwarded ? "Owner (+1 sneaky)" : "Song owner");
-                } else if (entry.isCorrect) {
-                  notes.push(entry.usedDoubleDown ? "2x Double Down hit!" : "Guessed owner");
-                  if (entry.speedBonus) notes.push("Fast bonus (+1)");
-                } else if (entry.usedDoubleDown) {
-                  notes.push("Double Down miss (-1)");
+                if (isHitster) {
+                  if (state.hitsterStyle === "timeline") {
+                    notes.push(entry.timelinePlaced ? "Placed on timeline (+2)" : entry.timelineSlot !== null ? "Wrong timeline slot" : "No answer");
+                  } else if (entry.yearOutcome) {
+                    notes.push(entry.yearOutcome);
+                  } else {
+                    notes.push("No year guessed");
+                  }
+                  if (entry.usedDoubleDown) notes.push(entry.isCorrect ? "2x bonus" : "2x miss (-1)");
+                  if (entry.speedBonus) notes.push("Fast (+1)");
                 } else {
-                  notes.push(guessed ? `Guessed ${guessed.name}` : "No vote");
-                }
-
-                if (entry.yearOutcome) notes.push(entry.yearOutcome);
-                if (state.hitsterMode === "timeline" && entry.timelineSlot !== null) {
-                  notes.push(entry.timelinePlaced ? "Timeline +2" : "Timeline miss");
+                  if (entry.isOwner) notes.push(latest.sneakyAwarded ? "Owner (+1 sneaky)" : "Song owner");
+                  else if (entry.isCorrect) {
+                    notes.push(entry.usedDoubleDown ? "2x Double Down hit!" : "Guessed owner");
+                    if (entry.speedBonus) notes.push("Fast (+1)");
+                  } else if (entry.usedDoubleDown) notes.push("Double Down miss (-1)");
+                  else notes.push(guessed ? `Guessed ${guessed.name}` : "No vote");
                 }
 
                 const delta = entry.totalDelta ?? 0;
@@ -3082,7 +3145,6 @@ function renderRoundReveal(slip) {
       <aside class="surface-panel">
         <h2>Club standings</h2>
         <p class="small-note">After round ${state.roundIndex + 1} of ${state.potOrder.length}</p>
-
         <ul class="leaderboard-list">
           ${board
             .map((p, i) => {
@@ -3094,7 +3156,7 @@ function renderRoundReveal(slip) {
                   <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
                   <div>
                     <div class="player-name">${esc(p.name)}</div>
-                    <div class="small-note">${state.hitsterMode === "timeline" ? `${p.timelineCount} timeline ${p.timelineCount === 1 ? "card" : "cards"}` : `${p.correctCount} right`}${state.doubleDownEnabled ? ` · ${p.chipsLeft} ${p.chipsLeft === 1 ? "chip" : "chips"}` : ""}</div>
+                    <div class="small-note">${isHitster && state.hitsterStyle === "timeline" ? `${p.timelineCount} timeline ${p.timelineCount === 1 ? "card" : "cards"}` : `${p.correctCount} right`}${state.doubleDownEnabled ? ` · ${p.chipsLeft} ${p.chipsLeft === 1 ? "chip" : "chips"}` : ""}</div>
                   </div>
                 </div>
                 <div style="display: flex; align-items: baseline; gap: 10px;">
@@ -3105,23 +3167,16 @@ function renderRoundReveal(slip) {
             })
             .join("")}
         </ul>
-
         <div style="margin-top: 22px;">
           <button type="button" class="btn-primary btn-block" id="btn-next-round">
-            ${
-              hasMoreRounds
-                ? `Play next song (Round ${state.roundIndex + 2} of ${state.potOrder.length})`
-                : "See final podium"
-            }
+            ${hasMoreRounds ? `Play next song (Round ${state.roundIndex + 2} of ${state.potOrder.length})` : "See final podium"}
           </button>
         </div>
       </aside>
     </section>
   `;
 
-  document.getElementById("btn-reveal-add-playlist")?.addEventListener("click", () => {
-    addSlipImmediatelyToPlaylist(slip);
-  });
+  document.getElementById("btn-reveal-add-playlist")?.addEventListener("click", () => addSlipImmediatelyToPlaylist(slip));
 
   document.getElementById("btn-next-round").addEventListener("click", () => {
     stopPreviewAudio();
@@ -3138,7 +3193,7 @@ function renderRoundReveal(slip) {
 }
 
 /* ==========================================================================
-   View 5: Final Podium & Spotify Playlist Export
+   View 5: Final Podium
    ========================================================================== */
 
 function renderFinished() {
@@ -3146,24 +3201,20 @@ function renderFinished() {
   const board = getSortedLeaderboard(state);
   const winner = board[0];
   const awards = computeClubAwards(state);
-
   const podiumSlots = [
     board[1] ? { rank: "2nd place", player: board[1], first: false } : null,
     board[0] ? { rank: "Club champion", player: board[0], first: true } : null,
     board[2] ? { rank: "3rd place", player: board[2], first: false } : null,
   ].filter(Boolean);
 
-  // Collect all played tracks (works for both Classic & Mr. White)
   const playedTracks =
-    state.gameVariant === "mr_white"
-      ? state.roundHistory.flatMap((r) => r.slips || [])
-      : state.roundHistory;
+    state.gameVariant === "mr_white" ? state.roundHistory.flatMap((r) => r.slips || []) : state.roundHistory;
 
   dom.main.innerHTML = `
     <section>
       <div style="text-align: center; max-width: 680px; margin: 0 auto 28px;">
         <h1>${esc(winner ? `${winner.name} wins Guilty Tracker` : "Game complete!")}</h1>
-        <p style="margin: 0 auto;">All rounds wrapped up! Save tonight's songs to a Spotify playlist or jump straight into a rematch.</p>
+        <p style="margin: 0 auto;">Save tonight's tracks to Spotify or pick another game mode for Round 2.</p>
       </div>
 
       <div class="podium-grid">
@@ -3176,7 +3227,7 @@ function renderFinished() {
               ${esc(getInitials(slot.player.name))}
             </div>
             <h2>${esc(slot.player.name)}</h2>
-            <p class="small-note" style="margin: 4px auto 0;">${slot.player.score} ${slot.player.score === 1 ? "point" : "points"}${state.hitsterMode === "timeline" ? ` · ${slot.player.timelineCount} timeline cards` : ` · ${slot.player.correctCount} right`}</p>
+            <p class="small-note" style="margin: 4px auto 0;">${slot.player.score} ${slot.player.score === 1 ? "point" : "points"}${state.gameVariant === "hitster" && state.hitsterStyle === "timeline" ? ` · ${slot.player.timelineCount} timeline cards` : ""}</p>
           </div>`
           )
           .join("")}
@@ -3206,27 +3257,24 @@ function renderFinished() {
 
       <div class="workspace-grid" style="margin-top: 28px;">
         <div class="surface-panel">
-          <h2>Tonight's full song pot</h2>
+          <h2>Tonight's tracks</h2>
           <table class="tracklist-table">
             <thead>
               <tr>
                 <th>Song</th>
-                <th>Picked by</th>
+                <th>Details</th>
                 <th>Spotify</th>
               </tr>
             </thead>
             <tbody>
               ${playedTracks
                 .map((r) => {
-                  const owner = getPlayerById(state, r.ownerId || r.playerId);
+                  const owner = r.ownerId || r.playerId ? getPlayerById(state, r.ownerId || r.playerId) : null;
                   const url = buildSpotifyOpenUrl(r);
                   return `
                   <tr>
-                    <td>
-                      <strong>${esc(r.title)}</strong>${r.releaseYear ? ` <span class="small-note">(${r.releaseYear})</span>` : ""}<br />
-                      <span class="small-note">${esc(r.artist)}</span>
-                    </td>
-                    <td>${esc(owner?.name || "Unknown")}</td>
+                    <td><strong>${esc(r.title)}</strong><br /><span class="small-note">${esc(r.artist)}</span></td>
+                    <td>${esc(owner ? owner.name : r.releaseYear ? String(r.releaseYear) : "Club track")}</td>
                     <td><a href="${esc(url)}" target="_blank" rel="noopener">Open</a></td>
                   </tr>`;
                 })
@@ -3237,76 +3285,49 @@ function renderFinished() {
 
         <aside class="surface-panel" style="display: flex; flex-direction: column; gap: 14px;">
           <h2>Keep tonight's playlist</h2>
-          <p class="small-note">Save every track from tonight into a new or existing Spotify playlist.</p>
-
           ${runtime.spotifyConnected ? renderPlaylistSelectorHtml("final-playlist-select") : ""}
-
           ${
             runtime.spotifyConnected
-              ? `<button type="button" class="btn-primary btn-block" id="btn-final-export-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
-                  ${
-                    runtime.playlistBusy
-                      ? "Adding to Spotify..."
-                      : state.activePlaylistId
-                        ? `Sync all songs to "${esc(state.activePlaylistName)}"`
-                        : "Save as Spotify playlist"
-                  }
-                </button>`
-              : `<button type="button" class="btn-primary btn-block" id="btn-final-connect-spotify">
-                  Connect Spotify &amp; save playlist
-                </button>`
+              ? `<button type="button" class="btn-primary btn-block" id="btn-final-export-playlist" ${runtime.playlistBusy ? "disabled" : ""}>${runtime.playlistBusy ? "Adding to Spotify..." : "Save to Spotify playlist"}</button>`
+              : `<button type="button" class="btn-primary btn-block" id="btn-final-connect-spotify">Connect Spotify &amp; save playlist</button>`
           }
-
-          ${
-            state.lastPlaylistUrl || state.activePlaylistUrl
-              ? `<a class="btn-secondary btn-block" href="${esc(state.activePlaylistUrl || state.lastPlaylistUrl)}" target="_blank" rel="noopener">Open Spotify playlist</a>`
-              : ""
-          }
-
           <button type="button" class="btn-secondary btn-block" id="btn-copy-tracklist">Copy tracklist text</button>
-
-          <div style="padding-top: 14px; border-top: 1px solid var(--border);">
-            <button type="button" class="btn-secondary btn-block" id="btn-play-rematch">Play again with same club</button>
+          <div style="padding-top: 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px;">
+            <button type="button" class="btn-secondary btn-block" id="btn-play-rematch">Play same mode again</button>
+            <button type="button" class="text-btn btn-block" id="btn-pick-new-mode">Switch to another game mode</button>
           </div>
         </aside>
       </div>
     </section>
   `;
 
-  if (runtime.spotifyConnected) {
-    wirePlaylistSelector(dom.main, "final-playlist-select");
-  }
-
+  if (runtime.spotifyConnected) wirePlaylistSelector(dom.main, "final-playlist-select");
   document.getElementById("btn-final-export-playlist")?.addEventListener("click", handleCreatePlaylist);
   document.getElementById("btn-final-connect-spotify")?.addEventListener("click", openSpotifyModal);
-
   document.getElementById("btn-copy-tracklist")?.addEventListener("click", async () => {
-    const lines = playedTracks.map((r, i) => {
-      const owner = getPlayerById(state, r.ownerId || r.playerId);
-      return `${i + 1}. ${r.title} - ${r.artist} (picked by ${owner?.name || "Unknown"}) ${buildSpotifyOpenUrl(r)}`;
-    });
+    const lines = playedTracks.map((r, i) => `${i + 1}. ${r.title} - ${r.artist} ${buildSpotifyOpenUrl(r)}`);
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
-      showToast("Tracklist copied to clipboard.", "success");
-    } catch {
-      showToast("Could not copy automatically.", "error");
-    }
+      showToast("Tracklist copied.", "success");
+    } catch {}
   });
-
   document.getElementById("btn-play-rematch")?.addEventListener("click", () => {
     resetForRematch(state);
-    if (state.mode === "room" && runtime.roomHost) {
-      state.phase = "collect";
-      if (state.gameVariant === "mr_white" && state.players.length >= 3) {
-        assignMrWhiteRoles(state);
-      }
-    }
+    runtime.lobbyScreen = "host_setup";
+    if (state.mode === "room" && runtime.roomHost) state.phase = "collect";
     persistAndRender({ clearVotes: true, clearSubmissions: true });
+  });
+  document.getElementById("btn-pick-new-mode")?.addEventListener("click", () => {
+    closeHostRoom();
+    resetForRematch(state);
+    state.roomCode = null;
+    runtime.lobbyScreen = "host_modes";
+    persistAndRender();
   });
 }
 
 /* ==========================================================================
-   Kahoot Phone Client View (Supports Hitster Timeline, Year, Double Down, Blitz & Mr. White!)
+   Phone Client View (Kahoot PIN Player: Guilty Pot, Hitster, Mr. White!)
    ========================================================================== */
 
 async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
@@ -3317,7 +3338,7 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
     return;
   }
   if (!cleanName) {
-    if (!silent) showToast("Enter your name.", "error");
+    if (!silent) showToast("Enter your nickname.", "error");
     return;
   }
 
@@ -3332,16 +3353,6 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
     onStateUpdate: (roomView) => {
       runtime.phoneRoomView = roomView;
       runtime.phoneDisconnected = false;
-      if (
-        roomView.phase === "collect" &&
-        Array.isArray(roomView.mySlips) &&
-        roomView.mySlips.length === 0 &&
-        runtime.phoneDraftSlips.length > 0 &&
-        roomView.submissionCounts &&
-        !roomView.submissionCounts[runtime.phonePlayerId]
-      ) {
-        runtime.phoneDraftSlips = [];
-      }
       savePhoneSession({
         pin: cleanPin,
         playerId: runtime.phonePlayerId,
@@ -3354,9 +3365,7 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
       runtime.phoneDisconnected = true;
       render();
     },
-    onError: (msg) => {
-      showToast(msg, "error");
-    },
+    onError: (msg) => showToast(msg, "error"),
   });
 
   try {
@@ -3382,19 +3391,15 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
       draftSlips: runtime.phoneDraftSlips,
     });
     sessionStorage.setItem("guilty_tracker_tab_role", "player");
-    dom.btnOpenSpotify.classList.add("hidden");
-    if (!silent) {
-      showToast(`Joined room ${formatPinDisplay(cleanPin)}!`, "success");
-    }
+    if (!silent) showToast(`Joined game ${formatPinDisplay(cleanPin)}!`, "success");
   } catch (err) {
     client.close();
     if (silent) {
       clearPhoneSession();
       runtime.isPhoneClient = false;
       runtime.phoneRoomView = null;
-      runtime.lobbyView = "join";
-      dom.btnOpenSpotify.classList.remove("hidden");
-      showToast("Previous room ended. Enter a new Game PIN to join.", "error");
+      runtime.lobbyScreen = "join";
+      showToast("Previous room ended. Enter a new Game PIN.", "error");
     } else {
       showToast(err.message || "Could not join room.", "error");
     }
@@ -3415,8 +3420,7 @@ function leavePhoneRoom() {
   runtime.phoneRoomView = null;
   runtime.phoneDisconnected = false;
   runtime.phoneDraftSlips = [];
-  runtime.lobbyView = "host";
-  dom.btnOpenSpotify.classList.remove("hidden");
+  runtime.lobbyScreen = "join";
 
   const cleanUrl = new URL(window.location.href);
   cleanUrl.searchParams.delete("pin");
@@ -3428,23 +3432,21 @@ function leavePhoneRoom() {
 function renderPhoneClient() {
   if (!runtime.phoneRoomView) {
     dom.main.innerHTML = `
-      <section class="handoff-stage">
-        <div class="pin-hero-box" style="margin-bottom: 20px;">
-          <div class="pin-label">Joining Game PIN</div>
+      <section class="kahoot-landing">
+        <div class="pin-hero-box" style="max-width: 340px; margin-bottom: 18px;">
+          <div class="pin-label">Game PIN</div>
           <div class="pin-digits">${esc(formatPinDisplay(runtime.phoneRoomPin))}</div>
         </div>
-        <h1>${runtime.phoneJoining ? "Reconnecting..." : "What's your name?"}</h1>
-        <p>Join Guilty Tracker to secretly drop your songs into the pot and vote from your phone.</p>
-        <form id="phone-join-form" style="display: flex; flex-direction: column; gap: 12px; max-width: 340px; margin: 0 auto;">
-          <input type="text" id="phone-name-input" class="text-input" placeholder="Your name" maxlength="28" value="${esc(runtime.phonePlayerName)}" required autocomplete="off" />
-          <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>
-            ${runtime.phoneJoining ? "Joining room..." : "Join game"}
-          </button>
-          <button type="button" class="text-btn" id="btn-cancel-pin-join">Back to home</button>
-        </form>
+        <h1>${runtime.phoneJoining ? "Joining..." : "Enter your nickname"}</h1>
+        <div class="kahoot-join-card">
+          <form id="phone-join-form" style="display: flex; flex-direction: column; gap: 12px;">
+            <input type="text" id="phone-name-input" class="text-input" placeholder="Your nickname" maxlength="28" value="${esc(runtime.phonePlayerName)}" required autocomplete="off" />
+            <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>${runtime.phoneJoining ? "Joining..." : "Enter"}</button>
+            <button type="button" class="text-btn" id="btn-cancel-pin-join">Back to PIN screen</button>
+          </form>
+        </div>
       </section>
     `;
-
     document.getElementById("phone-join-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       await connectAsPhonePlayer(runtime.phoneRoomPin, document.getElementById("phone-name-input").value.trim());
@@ -3456,34 +3458,40 @@ function renderPhoneClient() {
   const room = runtime.phoneRoomView;
   const reconnectBanner = runtime.phoneDisconnected
     ? `<div class="notice-banner" style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
-        <span>Connection paused (phone slept).</span>
+        <span>Connection paused.</span>
         <button type="button" class="btn-secondary" id="btn-phone-reconnect" style="min-height: 34px; padding: 0 12px;">Reconnect</button>
       </div>`
     : "";
 
-  // Phone: Collect Phase (Classic OR Music Mr. White secret role card!)
+  // Phone: Lobby / Collect phase
   if (room.phase === "lobby" || room.phase === "collect") {
-    const needed = room.songsPerPlayer || 2;
+    const needed = room.songsPerPlayer || 0;
+    const isMrWhiteTheme = room.gameVariant === "mr_white" && room.mrWhiteStyle === "theme_bring";
+
+    if (needed === 0) {
+      // Random Hitster or Mr. White 2 Close Songs: wait cleanly for host to start!
+      dom.main.innerHTML = `
+        <section class="handoff-stage">
+          ${reconnectBanner}
+          <p class="small-note">Game PIN ${esc(formatPinDisplay(runtime.phoneRoomPin))}</p>
+          <h1>You're in, ${esc(runtime.phonePlayerName)}!</h1>
+          <p>Watch the host screen — ${room.gameVariant === "hitster" ? "Random Hitster is about to start!" : "your secret Mr. White song card will appear here as soon as the host deals!"}</p>
+        </section>
+      `;
+      wirePhoneReconnect();
+      return;
+    }
+
     const mySlips = runtime.phoneDraftSlips;
     const remaining = Math.max(0, needed - mySlips.length);
-    const isMrWhiteVariant = room.gameVariant === "mr_white";
-
     let roleBanner = "";
-    if (isMrWhiteVariant) {
+    if (isMrWhiteTheme) {
       if (room.isMrWhite) {
-        roleBanner = `
-          <div class="mrwhite-role-card is-impostor">
-            <h3>You are MR. WHITE</h3>
-            <p class="small-note" style="color: var(--text);">You do not know the secret music theme. Drop 1 bluff song and try to blend in!</p>
-          </div>`;
+        roleBanner = `<div class="mrwhite-role-card is-impostor"><h3>You are MR. WHITE</h3><p class="small-note" style="color: var(--text);">Drop 1 bluff song and blend in!</p></div>`;
       } else if (room.secretTheme) {
-        roleBanner = `
-          <div class="mrwhite-role-card">
-            <h3>Secret theme: ${esc(room.secretTheme)}</h3>
-            <p class="small-note" style="color: var(--text);">Drop 1 song that fits this theme without making it too obvious for Mr. White.</p>
-          </div>`;
+        roleBanner = `<div class="mrwhite-role-card"><h3>Secret theme: ${esc(room.secretTheme)}</h3><p class="small-note" style="color: var(--text);">Drop 1 song matching this theme.</p></div>`;
       } else {
-        roleBanner = `<div class="notice-banner">Waiting for at least 3 players to join before dealing Mr. White roles...</div>`;
+        roleBanner = `<div class="notice-banner">Waiting for 3+ players before dealing Mr. White themes...</div>`;
       }
     }
 
@@ -3491,25 +3499,22 @@ function renderPhoneClient() {
       <section class="surface-panel" style="max-width: 560px; margin: 0 auto;">
         ${reconnectBanner}
         <p class="small-note" style="margin-bottom: 4px;">Game PIN ${esc(formatPinDisplay(runtime.phoneRoomPin))}</p>
-        <h2>Hi ${esc(runtime.phonePlayerName)}, fill the pot</h2>
+        <h2>Hi ${esc(runtime.phonePlayerName)}, drop your songs</h2>
         ${roleBanner}
-        <p class="small-note">
-          ${remaining > 0 ? `Drop ${remaining} more ${remaining === 1 ? "song" : "songs"} secretly into the pot.` : "You're all set! Watch the host screen."}
-        </p>
+        <p class="small-note">${remaining > 0 ? `Drop ${remaining} more ${remaining === 1 ? "song" : "songs"} secretly.` : "You're all set! Watch the host screen."}</p>
 
         ${
-          remaining > 0 && (!isMrWhiteVariant || room.isMrWhite || room.secretTheme)
-            ? `
-          <form class="input-row" id="phone-search-form" style="margin-top: 14px;">
-            <input type="text" id="phone-search-input" class="text-input" placeholder="Search song or paste Spotify link" value="${esc(runtime.searchQuery)}" />
-            <button type="submit" class="btn-secondary">${runtime.searchLoading ? "..." : "Search"}</button>
-          </form>
-          ${renderSearchResultsHtml()}
-          <form id="phone-manual-form" style="margin-top: 14px; display: flex; flex-direction: column; gap: 10px;">
-            <input type="text" id="phone-manual-title" class="text-input" placeholder="Or type song title" />
-            <input type="text" id="phone-manual-artist" class="text-input" placeholder="Artist name" />
-            <button type="submit" class="btn-secondary">Drop manual slip</button>
-          </form>`
+          remaining > 0 && (!isMrWhiteTheme || room.isMrWhite || room.secretTheme)
+            ? `<form class="input-row" id="phone-search-form" style="margin-top: 14px;">
+                <input type="text" id="phone-search-input" class="text-input" placeholder="Search song or paste Spotify link" value="${esc(runtime.searchQuery)}" />
+                <button type="submit" class="btn-secondary">${runtime.searchLoading ? "..." : "Search"}</button>
+              </form>
+              ${renderSearchResultsHtml()}
+              <form id="phone-manual-form" style="margin-top: 14px; display: flex; flex-direction: column; gap: 10px;">
+                <input type="text" id="phone-manual-title" class="text-input" placeholder="Or type song title" />
+                <input type="text" id="phone-manual-artist" class="text-input" placeholder="Artist name" />
+                <button type="submit" class="btn-secondary">Drop manual slip</button>
+              </form>`
             : ""
         }
 
@@ -3518,10 +3523,7 @@ function renderPhoneClient() {
             .map(
               (s, i) => `
             <li class="my-slip-row">
-              <div>
-                <strong>${esc(s.title)}</strong>
-                <span>${esc(s.artist)}${s.releaseYear ? ` (${s.releaseYear})` : ""}</span>
-              </div>
+              <div><strong>${esc(s.title)}</strong><span>${esc(s.artist)}${s.releaseYear ? ` (${s.releaseYear})` : ""}</span></div>
               <button type="button" class="btn-danger-link" data-phone-remove="${i}">Remove</button>
             </li>`
             )
@@ -3531,15 +3533,9 @@ function renderPhoneClient() {
     `;
 
     wirePhoneReconnect();
-
     const syncDraft = async () => {
       try {
-        savePhoneSession({
-          pin: runtime.phoneRoomPin,
-          playerId: runtime.phonePlayerId,
-          playerName: runtime.phonePlayerName,
-          draftSlips: runtime.phoneDraftSlips,
-        });
+        savePhoneSession({ pin: runtime.phoneRoomPin, playerId: runtime.phonePlayerId, playerName: runtime.phonePlayerName, draftSlips: runtime.phoneDraftSlips });
         await runtime.phoneClient.submitSlips(runtime.phoneDraftSlips);
         playSlipDrop();
         renderPhoneClient();
@@ -3547,7 +3543,6 @@ function renderPhoneClient() {
         showToast(err.message || "Could not sync slip.", "error");
       }
     };
-
     document.getElementById("phone-search-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const q = document.getElementById("phone-search-input").value.trim();
@@ -3559,7 +3554,6 @@ function renderPhoneClient() {
       runtime.searchLoading = false;
       renderPhoneClient();
     });
-
     dom.main.querySelectorAll("[data-pick-track]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const t = runtime.searchResults[Number(btn.dataset.pickTrack)];
@@ -3570,7 +3564,6 @@ function renderPhoneClient() {
         await syncDraft();
       });
     });
-
     document.getElementById("phone-manual-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const title = document.getElementById("phone-manual-title").value.trim();
@@ -3579,7 +3572,6 @@ function renderPhoneClient() {
       runtime.phoneDraftSlips.push({ title, artist });
       await syncDraft();
     });
-
     dom.main.querySelectorAll("[data-phone-remove]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         runtime.phoneDraftSlips.splice(Number(btn.dataset.phoneRemove), 1);
@@ -3592,7 +3584,52 @@ function renderPhoneClient() {
   // Phone: Round Phase
   const round = room.currentRound;
   if (room.phase === "round" && round) {
-    // Mr. White Listening Phase
+    // 1) Mr. White Secret Song Card Discussion View (2 Close Songs / Blank Song)
+    if (round.subPhase === "mrwhite_discuss" || round.subPhase === "mrwhite_cards") {
+      const song = room.secretSong;
+      const isBlank = room.mrWhiteStyle === "blank_song" && room.isMrWhite;
+      dom.main.innerHTML = `
+        <section class="surface-panel" style="max-width: 520px; margin: 0 auto; text-align: center;">
+          ${reconnectBanner}
+          <p class="small-note">Music Mr. White · Round ${round.roundNumber}</p>
+          <h2>Your secret song card</h2>
+
+          ${
+            runtime.phoneCardHidden
+              ? `<div class="secret-song-cover" style="margin: 18px 0;">
+                  <p class="small-note">Card hidden so nobody can peek.</p>
+                </div>`
+              : isBlank
+                ? `<div class="mrwhite-role-card is-impostor" style="margin: 18px 0; text-align: left;">
+                    <h3>You are MR. WHITE</h3>
+                    <p class="small-note" style="color: var(--text);">You have no song! Listen to everyone's clues and bluff.</p>
+                  </div>`
+                : `<article class="paper-slip" style="margin: 18px 0; text-align: left;">
+                    <div class="paper-slip-top">
+                      <div class="slip-vinyl-placeholder" aria-hidden="true"></div>
+                      <div class="slip-meta">
+                        <div class="slip-title">${esc(song?.title || "Secret Song")}</div>
+                        <div class="slip-artist">${esc(song?.artist || "")}</div>
+                      </div>
+                    </div>
+                  </article>`
+          }
+
+          <button type="button" class="btn-secondary btn-block" id="btn-toggle-hide-card">
+            ${runtime.phoneCardHidden ? "Show my secret song" : "Hide card from neighbors"}
+          </button>
+          <p class="small-note" style="margin-top: 14px;">Give subtle clues about your song without naming it. Voting opens on your phone as soon as the host starts it.</p>
+        </section>
+      `;
+      wirePhoneReconnect();
+      document.getElementById("btn-toggle-hide-card").addEventListener("click", () => {
+        runtime.phoneCardHidden = !runtime.phoneCardHidden;
+        renderPhoneClient();
+      });
+      return;
+    }
+
+    // 2) Mr. White Theme-Bring Listening
     if (round.subPhase === "mrwhite_listen") {
       dom.main.innerHTML = `
         <section class="handoff-stage">
@@ -3600,14 +3637,13 @@ function renderPhoneClient() {
           <p class="small-note">Music Mr. White · Listening (${(round.listenIndex || 0) + 1} of ${round.totalRounds})</p>
           <h2>${esc(round.title)}</h2>
           <p>${esc(round.artist)} · Brought by <strong>${esc(round.ownerName || "Player")}</strong></p>
-          <p class="small-note">${room.isMrWhite ? "You are MR. WHITE. Listen carefully to guess the theme!" : `Your secret theme: ${esc(room.secretTheme || "")}`}</p>
         </section>
       `;
       wirePhoneReconnect();
       return;
     }
 
-    // Reveal Phase (Classic or Mr. White)
+    // 3) Reveal Screen
     if (round.revealed) {
       if (room.gameVariant === "mr_white") {
         dom.main.innerHTML = `
@@ -3616,7 +3652,13 @@ function renderPhoneClient() {
             <p class="small-note">Music Mr. White Reveal</p>
             <h1>${esc(round.mrWhiteName || "Mr. White")}</h1>
             <p>${round.caughtMrWhite ? "The club caught Mr. White!" : `${esc(round.accusedName)} was innocent! Mr. White escaped!`}</p>
-            ${round.mrWhiteTheme ? `<p class="small-note">Secret theme: <strong>${esc(round.mrWhiteTheme)}</strong></p>` : ""}
+            ${
+              round.civilianSong
+                ? `<p class="small-note">Club song: <strong>${esc(round.civilianSong.title)}</strong>${round.impostorSong ? ` · Twin song: <strong>${esc(round.impostorSong.title)}</strong>` : ""}</p>`
+                : round.mrWhiteTheme
+                  ? `<p class="small-note">Secret theme: <strong>${esc(round.mrWhiteTheme)}</strong></p>`
+                  : ""
+            }
             <p class="small-note">Your score: <strong>${room.scores?.[runtime.phonePlayerId] || 0}</strong></p>
           </section>
         `;
@@ -3625,35 +3667,24 @@ function renderPhoneClient() {
       }
 
       const delta = round.myTotalDelta ?? 0;
-      const summaryParts = [];
-      if (round.isMySong) {
-        summaryParts.push(round.sneakyBonusEarned ? "Sneaky pick! (+1 pt)" : "Your song!");
-      } else if (round.myGuessCorrect) {
-        summaryParts.push(`Right guess (${round.ownerName})!`);
-        if (round.mySpeedBonus) summaryParts.push("Fast Finger +1!");
-      } else {
-        summaryParts.push(`It was ${round.ownerName}.`);
-      }
-      if (round.myTimelinePlaced) summaryParts.push("Added to your timeline (+2 pts)!");
-
       dom.main.innerHTML = `
         <section class="handoff-stage">
           ${reconnectBanner}
           <p class="small-note">Round ${round.roundNumber} reveal${round.releaseYear ? ` · ${round.releaseYear}` : ""}</p>
-          <h1>${esc(round.ownerName)}</h1>
-          <p>${esc(summaryParts.join(" "))}</p>
-          <p class="small-note"><strong>${esc(round.title)}</strong> by ${esc(round.artist)} · Round: <strong>${delta >= 0 ? `+${delta}` : delta}</strong> · Total: <strong>${room.scores?.[runtime.phonePlayerId] || 0}</strong></p>
+          <h1>${esc(room.gameVariant === "hitster" ? String(round.releaseYear || round.title) : round.ownerName || round.title)}</h1>
+          <p><strong>${esc(round.title)}</strong> by ${esc(round.artist)}</p>
+          <p class="small-note">Round: <strong>${delta >= 0 ? `+${delta}` : delta}</strong> · Total score: <strong>${room.scores?.[runtime.phonePlayerId] || 0}</strong></p>
         </section>
       `;
       wirePhoneReconnect();
       return;
     }
 
-    // Voting Screen (Classic Pot OR Mr. White Vote)
+    // 4) Active Voting / Timeline Placement Screen!
     const roundKey = `${room.gameVariant}_${round.roundNumber}_${round.subPhase}`;
     if (runtime.phoneVoteDraft.roundKey !== roundKey) {
       runtime.phoneVoteDraft = {
-        guessedPlayerId: room.myVote || "",
+        guessedPlayerId: room.myVote && room.myVote !== "hitster_locked" ? room.myVote : "",
         yearGuess: room.myVoteMeta?.yearGuess || 2000,
         timelineSlot: room.myVoteMeta?.timelineSlot ?? null,
         doubleDown: Boolean(room.myVoteMeta?.doubleDown),
@@ -3663,50 +3694,46 @@ function renderPhoneClient() {
 
     const draft = runtime.phoneVoteDraft;
     const isMrWhiteVote = round.subPhase === "mrwhite_vote";
+    const isHitster = !isMrWhiteVote && room.gameVariant === "hitster";
+    const showWhoGrid = isMrWhiteVote || room.gameVariant === "guilty_pot" || (isHitster && room.hitsterSource === "players" && room.hitsterAlsoGuessOwner);
     const chipsLeft = room.myChips ?? 0;
     const timeline = room.myTimeline || createStarterTimeline();
     const slots = getTimelineSlots(timeline);
+
+    const canLock = isHitster
+      ? room.hitsterStyle === "timeline"
+        ? draft.timelineSlot !== null
+        : Boolean(draft.yearGuess)
+      : Boolean(draft.guessedPlayerId);
 
     dom.main.innerHTML = `
       <section class="surface-panel" style="max-width: 560px; margin: 0 auto;">
         ${reconnectBanner}
         ${renderBlitzBarHtml(room.timerSeconds, room.roundStartedAt)}
         <p class="small-note">${isMrWhiteVote ? `Music Mr. White · Round ${round.roundNumber}` : `Round ${round.roundNumber} of ${round.totalRounds}`}</p>
-        <h2>${isMrWhiteVote ? "Who is Mr. White?" : esc(round.title)}</h2>
-        ${!isMrWhiteVote ? `<p class="small-note" style="margin-bottom: 12px;">${esc(round.artist)}</p>` : ""}
+        <h2>${isMrWhiteVote ? "Who is Mr. White?" : isHitster ? (room.hitsterStyle === "timeline" ? "Place on your Hitster timeline" : "Guess the release year") : esc(round.title)}</h2>
+        ${!isMrWhiteVote && !isHitster ? `<p class="small-note" style="margin-bottom: 12px;">${esc(round.artist)}</p>` : ""}
 
         ${
-          !isMrWhiteVote && round.isMySong
-            ? `<div class="notice-banner is-success">This is your song. Tap anyone as a bluff so nobody notices!</div>`
-            : `<p>${isMrWhiteVote ? "Tap the player you think didn't know the secret music theme." : "Who put this song in the pot?"}</p>`
-        }
-
-        <div class="suspect-grid">
-          ${room.players
-            .map(
-              (p) => `
-            <button type="button" class="suspect-btn ${draft.guessedPlayerId === p.id ? "is-selected" : ""}" data-phone-pick="${esc(p.id)}">
-              <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
-              <span class="player-name">${esc(p.name)}</span>
-            </button>`
-            )
-            .join("")}
-        </div>
-
-        ${
-          room.doubleDownEnabled && (isMrWhiteVote ? !room.isMrWhite : !round.isMySong)
-            ? `<div style="margin-top: 14px;">
-                <button type="button" class="double-down-btn ${draft.doubleDown ? "is-armed" : ""}" id="btn-phone-doubledown" ${chipsLeft <= 0 ? "disabled" : ""}>
-                  ${draft.doubleDown ? "Double Down ARMED (+2 / -1)" : `Double Down (${chipsLeft} left)`}
-                </button>
+          showWhoGrid
+            ? `${!isMrWhiteVote && round.isMySong ? `<div class="notice-banner is-success">This is your song. Tap anyone as a bluff!</div>` : ""}
+              <div class="suspect-grid">
+                ${room.players
+                  .map(
+                    (p) => `
+                  <button type="button" class="suspect-btn ${draft.guessedPlayerId === p.id ? "is-selected" : ""}" data-phone-pick="${esc(p.id)}">
+                    <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
+                    <span class="player-name">${esc(p.name)}</span>
+                  </button>`
+                  )
+                  .join("")}
               </div>`
             : ""
         }
 
         ${
-          !isMrWhiteVote && room.hitsterMode === "year"
-            ? `<div class="hitster-panel">
-                <h3>Guess the release year (+2 exact, +1 within 3 yrs)</h3>
+          isHitster && room.hitsterStyle === "year"
+            ? `<div class="hitster-panel" style="border-top: none; padding-top: 4px;">
                 <div class="year-slider-row">
                   <input type="range" class="year-range" id="phone-year-slider" min="1960" max="2026" value="${esc(draft.yearGuess || 2000)}" />
                   <span class="year-readout" id="phone-year-readout">${esc(draft.yearGuess || 2000)}</span>
@@ -3716,9 +3743,9 @@ function renderPhoneClient() {
         }
 
         ${
-          !isMrWhiteVote && room.hitsterMode === "timeline"
-            ? `<div class="hitster-panel">
-                <h3>Place on your Hitster timeline (+2 pts)</h3>
+          isHitster && room.hitsterStyle === "timeline"
+            ? `<div class="hitster-panel" style="border-top: none; padding-top: 4px;">
+                <p class="small-note">Tap the slot where this song belongs chronologically (+2 pts):</p>
                 <div class="timeline-strip">
                   ${slots
                     .map((slot, idx) => {
@@ -3737,12 +3764,22 @@ function renderPhoneClient() {
             : ""
         }
 
+        ${
+          room.doubleDownEnabled && (!round.isMySong || isHitster)
+            ? `<div style="margin-top: 14px;">
+                <button type="button" class="double-down-btn ${draft.doubleDown ? "is-armed" : ""}" id="btn-phone-doubledown" ${chipsLeft <= 0 ? "disabled" : ""}>
+                  ${draft.doubleDown ? "Double Down ARMED (+bonus / -1)" : `Double Down (${chipsLeft} left)`}
+                </button>
+              </div>`
+            : ""
+        }
+
         <div style="margin-top: 18px;">
-          <button type="button" class="btn-primary btn-block" id="btn-phone-lock-vote" ${draft.guessedPlayerId ? "" : "disabled"}>
-            ${room.myVote ? "Update locked vote" : "Lock in vote"}
+          <button type="button" class="btn-primary btn-block" id="btn-phone-lock-vote" ${canLock ? "" : "disabled"}>
+            ${room.myVote ? "Update locked answer" : "Lock in answer"}
           </button>
         </div>
-        ${room.myVote ? `<p class="small-note" style="margin-top: 10px; color: var(--accent); text-align: center;">Vote locked in! Waiting for the reveal.</p>` : ""}
+        ${room.myVote ? `<p class="small-note" style="margin-top: 10px; color: var(--accent); text-align: center;">Answer locked in! Waiting for the reveal.</p>` : ""}
       </section>
     `;
 
@@ -3754,12 +3791,10 @@ function renderPhoneClient() {
         renderPhoneClient();
       });
     });
-
     document.getElementById("btn-phone-doubledown")?.addEventListener("click", () => {
       draft.doubleDown = !draft.doubleDown;
       renderPhoneClient();
     });
-
     const phoneSlider = document.getElementById("phone-year-slider");
     if (phoneSlider) {
       phoneSlider.addEventListener("input", (e) => {
@@ -3768,30 +3803,28 @@ function renderPhoneClient() {
         if (out) out.textContent = e.target.value;
       });
     }
-
     dom.main.querySelectorAll("[data-phone-slot]").forEach((btn) => {
       btn.addEventListener("click", () => {
         draft.timelineSlot = Number(btn.dataset.phoneSlot);
         renderPhoneClient();
       });
     });
-
     document.getElementById("btn-phone-lock-vote")?.addEventListener("click", async () => {
-      if (!draft.guessedPlayerId) return;
+      if (!canLock) return;
       try {
         const payload = {
-          guessedPlayerId: draft.guessedPlayerId,
-          yearGuess: !isMrWhiteVote && room.hitsterMode === "year" ? draft.yearGuess : null,
-          timelineSlot: !isMrWhiteVote && room.hitsterMode === "timeline" ? draft.timelineSlot : null,
+          guessedPlayerId: showWhoGrid ? draft.guessedPlayerId : "",
+          yearGuess: isHitster && room.hitsterStyle === "year" ? draft.yearGuess : null,
+          timelineSlot: isHitster && room.hitsterStyle === "timeline" ? draft.timelineSlot : null,
           doubleDown: Boolean(draft.doubleDown),
         };
         await runtime.phoneClient.submitVote(payload);
-        room.myVote = draft.guessedPlayerId;
+        room.myVote = payload.guessedPlayerId || "hitster_locked";
         room.myVoteMeta = payload;
         playVoteLock();
         renderPhoneClient();
       } catch (err) {
-        showToast(err.message || "Could not send vote.", "error");
+        showToast(err.message || "Could not send answer.", "error");
       }
     });
     return;
@@ -3800,8 +3833,8 @@ function renderPhoneClient() {
   dom.main.innerHTML = `
     <section class="handoff-stage">
       ${reconnectBanner}
-      <h2>${room.phase === "finished" ? "Game complete!" : "Pot shuffled & ready"}</h2>
-      <p>${room.phase === "finished" ? `Check the host screen for the final podium! Your final score: ${room.scores?.[runtime.phonePlayerId] || 0}.` : "Watch the host screen as Round 1 starts playing."}</p>
+      <h2>${room.phase === "finished" ? "Game complete!" : "Get ready!"}</h2>
+      <p>${room.phase === "finished" ? `Check the host screen for the final podium! Your final score: ${room.scores?.[runtime.phonePlayerId] || 0}.` : "Watch the host screen as Round 1 begins."}</p>
     </section>
   `;
   wirePhoneReconnect();

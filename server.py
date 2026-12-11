@@ -352,7 +352,8 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                 if action == "sync":
                     # Host pushes authoritative game phase/round/players/scores/mode
                     for key in (
-                        "phase", "gameVariant", "hitsterMode", "timerSeconds", "doubleDownEnabled",
+                        "phase", "gameVariant", "hitsterSource", "hitsterStyle", "hitsterAlsoGuessOwner",
+                        "mrWhiteStyle", "timerSeconds", "doubleDownEnabled",
                         "songsPerPlayer", "hideTitleUntilReveal", "players", "currentRound",
                         "scores", "doubleDownChips", "timelines", "roundStartedAt", "mrWhite"
                     ):
@@ -381,36 +382,55 @@ def build_player_view(room, player_id):
         if pid == player_id:
             my_slips.append(s)
 
-    game_variant = room.get("gameVariant", "classic")
+    game_variant = room.get("gameVariant", "guilty_pot")
+    mr_white_style = room.get("mrWhiteStyle", "song_pair")
     mr_white_data = room.get("mrWhite") or {}
     is_mr_white = game_variant == "mr_white" and mr_white_data.get("mrWhiteId") == player_id
+
+    # Secret song card for Mr. White song_pair / blank_song modes
+    secret_song = None
+    show_impostor_badge = False
+    if game_variant == "mr_white":
+        if mr_white_style == "song_pair":
+            secret_song = mr_white_data.get("impostorSong") if is_mr_white else mr_white_data.get("civilianSong")
+            show_impostor_badge = False  # Don't spoil who has the twin song!
+        elif mr_white_style == "blank_song":
+            secret_song = None if is_mr_white else mr_white_data.get("civilianSong")
+            show_impostor_badge = is_mr_white
+        elif mr_white_style == "theme_bring":
+            show_impostor_badge = is_mr_white
 
     current_round = room.get("currentRound")
     safe_round = None
     if current_round:
         revealed = bool(current_round.get("revealed"))
+        blind = bool(room.get("hideTitleUntilReveal")) or (game_variant == "hitster" and room.get("hitsterSource") == "random")
         safe_round = {
             "roundNumber": current_round.get("roundNumber"),
             "totalRounds": current_round.get("totalRounds"),
             "subPhase": current_round.get("subPhase", "playing"),
+            "listenIndex": current_round.get("listenIndex", 0),
             "slipDrawn": bool(current_round.get("slipDrawn", True)),
             "revealed": revealed,
             "isMySong": current_round.get("ownerId") == player_id,
             "ownerId": current_round.get("ownerId") if (revealed or current_round.get("showOwner")) else None,
             "ownerName": current_round.get("ownerName") if (revealed or current_round.get("showOwner")) else None,
             "releaseYear": current_round.get("releaseYear") if revealed else None,
-            "title": current_round.get("title") if (revealed or not room.get("hideTitleUntilReveal")) else "Mystery track",
-            "artist": current_round.get("artist") if (revealed or not room.get("hideTitleUntilReveal")) else "Listen closely",
-            "artwork": current_round.get("artwork") if (revealed or not room.get("hideTitleUntilReveal")) else "",
+            "title": current_round.get("title") if (revealed or not blind) else "Mystery track",
+            "artist": current_round.get("artist") if (revealed or not blind) else "Listen closely",
+            "artwork": current_round.get("artwork") if (revealed or not blind) else "",
             "accusedName": current_round.get("accusedName") if revealed else None,
             "mrWhiteName": current_round.get("mrWhiteName") if revealed else None,
             "caughtMrWhite": current_round.get("caughtMrWhite") if revealed else False,
             "mrWhiteTheme": mr_white_data.get("theme") if revealed else None,
+            "civilianSong": mr_white_data.get("civilianSong") if revealed else None,
+            "impostorSong": mr_white_data.get("impostorSong") if revealed else None,
+            "speakingOrder": mr_white_data.get("speakingOrder", []),
         }
 
     raw_vote = room.get("votes", {}).get(player_id)
     if isinstance(raw_vote, dict):
-        my_vote = raw_vote.get("guessedPlayerId")
+        my_vote = raw_vote.get("guessedPlayerId") or ("hitster_locked" if (raw_vote.get("timelineSlot") is not None or raw_vote.get("yearGuess") is not None) else None)
         my_vote_meta = raw_vote
     else:
         my_vote = raw_vote
@@ -423,18 +443,22 @@ def build_player_view(room, player_id):
         "code": room.get("code"),
         "phase": room.get("phase"),
         "gameVariant": game_variant,
-        "hitsterMode": room.get("hitsterMode", "off"),
+        "hitsterSource": room.get("hitsterSource", "random"),
+        "hitsterStyle": room.get("hitsterStyle", "timeline"),
+        "hitsterAlsoGuessOwner": bool(room.get("hitsterAlsoGuessOwner", False)),
+        "mrWhiteStyle": mr_white_style,
         "timerSeconds": room.get("timerSeconds", 0),
         "doubleDownEnabled": bool(room.get("doubleDownEnabled", False)),
         "roundStartedAt": room.get("roundStartedAt"),
-        "songsPerPlayer": 1 if game_variant == "mr_white" else room.get("songsPerPlayer", 2),
+        "songsPerPlayer": room.get("songsPerPlayer", 2),
         "hideTitleUntilReveal": room.get("hideTitleUntilReveal", False),
         "players": room.get("players", []),
         "submissionCounts": counts,
         "mySlips": my_slips,
         "myTimeline": timelines.get(player_id) or [{"id": "anchor_2000", "title": "Millennium Anchor", "artist": "Starter card", "year": 2000, "isAnchor": True}],
         "myChips": chips.get(player_id, 2),
-        "isMrWhite": is_mr_white,
+        "isMrWhite": show_impostor_badge,
+        "secretSong": secret_song,
         "secretTheme": None if is_mr_white else mr_white_data.get("theme"),
         "currentRound": safe_round,
         "myVote": my_vote,

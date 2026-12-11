@@ -1323,6 +1323,137 @@ p:last-child {
 }
 
 /* ==========================================================================
+   Kahoot-First Join Landing & Distinct Host Mode Cards
+   ========================================================================== */
+
+.topbar-host-btn {
+  min-height: 36px;
+  padding: 0 14px;
+  white-space: nowrap;
+}
+
+.kahoot-landing {
+  min-height: calc(100dvh - 140px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 16px 0 36px;
+}
+
+.kahoot-join-card {
+  width: 100%;
+  max-width: 430px;
+  margin-top: 22px;
+  padding: 28px 24px;
+  border-radius: var(--radius-lg);
+  background-color: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.44);
+  text-align: left;
+}
+
+.mode-picker-head {
+  text-align: center;
+  max-width: 620px;
+  margin: 0 auto 30px;
+}
+
+.mode-picker-head p {
+  margin: 0 auto;
+}
+
+.mode-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+  align-items: stretch;
+}
+
+.mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 14px;
+  padding: 26px 24px;
+  border-radius: var(--radius-lg);
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  position: relative;
+  overflow: hidden;
+  transition: transform var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.mode-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background-color: var(--mode-accent, var(--accent));
+}
+
+.mode-card:hover {
+  transform: translateY(-3px);
+  border-color: var(--mode-accent, var(--accent));
+  background-color: var(--surface-2);
+}
+
+.mode-card-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.mode-card-cta {
+  margin-top: auto;
+  padding-top: 8px;
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--mode-accent, var(--accent));
+}
+
+.clue-order-list {
+  list-style: none;
+  margin: 14px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.secret-song-cover {
+  padding: 28px 20px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg);
+  border: 1px dashed var(--border-strong);
+  text-align: center;
+}
+
+@media (max-width: 900px) {
+  .mode-cards-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .topbar-host-btn {
+    min-height: 34px;
+    padding: 0 11px;
+    font-size: var(--text-sm);
+  }
+}
+
+/* ==========================================================================
    Voting Panel (Table Mode + Secret Mode + Multi-Phone Room)
    ========================================================================== */
 
