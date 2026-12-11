@@ -10,6 +10,7 @@ import {
   HITSTER_ERAS,
   HITSTER_GENRES,
   MR_WHITE_SONG_PAIRS,
+  PROMPT_SHOWDOWN_PROMPTS,
   RANDOM_HITSTER_DECK,
   getEraIdForYear,
 } from "./music-decks.js";
@@ -210,6 +211,54 @@ export function createInitialState() {
       usedThemes: [],
       usedPairIds: [],
     },
+    // Prompt Showdown settings & state
+    showdownRoundCount: 5, // 3 | 5 | 7
+    showdownCustomPrompt: "",
+    showdownRevealOwners: true,
+    showdown: {
+      roundNumber: 0,
+      totalRounds: 5,
+      currentPrompt: "",
+      usedPrompts: [],
+      entries: [], // Shuffled anonymous slips for current prompt round
+      listenIndex: 0,
+      lastWinnerIds: [],
+      lastVoteCounts: {},
+    },
+    // Audio Twist settings & state (Reverse Track, Speed/Pitch Warp, Double Track, Chaos Mix)
+    twistStyle: "mix", // reverse | warp | double | mix
+    twistWarpDirection: "random", // fast | slow | random
+    twistWarpAutoNormalize: true,
+    twistSource: "random", // random | playlist | players
+    twistRoundCount: 8, // 6 | 8 | 10 | 15
+    twistGenres: [],
+    twistEras: [],
+    twistPlaylists: [], // [{ id, name, url, ownerName, tracks }]
+    twist: {
+      rounds: [], // [{ id, twistType, warpDirection, trackA, trackB }]
+      deckLabel: "",
+    },
+    // Music Bingo settings & state (Multi-playlist compatible!)
+    bingoSource: "playlist", // playlist | random | players
+    bingoGridSize: 4, // 3 | 4 | 5
+    bingoCardType: "songs", // songs | artists
+    bingoWinPattern: "line", // line | two_lines | full_house
+    bingoBlindMode: true,
+    bingoGenres: [],
+    bingoEras: [],
+    bingoPlaylists: [], // [{ id, name, url, ownerName, tracks }]
+    bingo: {
+      poolLabel: "",
+      callQueue: [],
+      callIndex: 0,
+      calledKeys: [],
+      currentRevealed: false,
+      cards: {}, // { [playerId]: [{ index, key, title, artist, isFree, playlistName }] }
+      marks: {}, // { [playerId]: number[] }
+      winners: [], // [{ playerId, rank, pattern, callNumber, points, winningCells }]
+      lastFalseSquares: {}, // { [playerId]: number[] }
+      lastEvent: null,
+    },
   };
 }
 
@@ -232,6 +281,9 @@ export function loadSavedGameState() {
       ...base,
       ...parsed,
       mrWhite: { ...base.mrWhite, ...(parsed.mrWhite || {}) },
+      showdown: { ...base.showdown, ...(parsed.showdown || {}) },
+      twist: { ...base.twist, ...(parsed.twist || {}) },
+      bingo: { ...base.bingo, ...(parsed.bingo || {}) },
     };
     // Migrate legacy Mr. White sub-styles seamlessly into unified classic 3-group mode
     if (merged.mrWhiteStyle === "song_pair" || merged.mrWhiteStyle === "blank_song") {
@@ -325,12 +377,21 @@ export function needsSongSubmission(state) {
   if (state.gameVariant === "guilty_pot") return true;
   if (state.gameVariant === "hitster") return state.hitsterSource === "players";
   if (state.gameVariant === "mr_white") return state.mrWhiteStyle === "theme_bring";
+  if (state.gameVariant === "audio_twist") return state.twistSource === "players";
+  if (state.gameVariant === "music_bingo") return state.bingoSource === "players";
+  if (state.gameVariant === "prompt_showdown") return false; // Prompt Showdown collects inside each prompt round
   return false;
 }
 
 export function getRequiredSlipsPerPlayer(state) {
+  if (state.gameVariant === "prompt_showdown" && state.phase === "round" && state.roundSubPhase === "showdown_submit") {
+    return 1;
+  }
   if (!needsSongSubmission(state)) return 0;
   if (state.gameVariant === "mr_white") return 1;
+  if (state.gameVariant === "music_bingo") {
+    return Math.max(3, Number(state.songsPerPlayer) || 4);
+  }
   return state.songsPerPlayer;
 }
 
@@ -817,7 +878,16 @@ export function assignMrWhiteRoles(state) {
 
 export function startCollectionPhase(state) {
   const isInstantHitster = state.gameVariant === "hitster" && state.hitsterSource !== "players";
-  const minPlayers = state.gameVariant === "mr_white" ? 3 : isInstantHitster ? 1 : 2;
+  const isInstantTwist = state.gameVariant === "audio_twist" && state.twistSource !== "players";
+  const isInstantBingo = state.gameVariant === "music_bingo" && state.bingoSource !== "players";
+  const isShowdown = state.gameVariant === "prompt_showdown";
+  const minPlayers =
+    state.gameVariant === "mr_white"
+      ? 3
+      : isInstantHitster || isInstantTwist || isInstantBingo
+        ? 1
+        : 2;
+
   if (state.players.length < minPlayers) {
     return {
       ok: false,
@@ -825,13 +895,27 @@ export function startCollectionPhase(state) {
         minPlayers === 3
           ? "Music Mr. White needs at least 3 players."
           : minPlayers === 1
-            ? "Add at least 1 player to start Hitster."
+            ? "Add at least 1 player to start."
             : "Add at least 2 players to start.",
     };
   }
 
   for (const p of state.players) {
     ensurePlayerExtras(state, p.id);
+  }
+
+  if (isShowdown) {
+    return startPromptShowdownGame(state);
+  }
+
+  if (isInstantTwist) {
+    const deckRes = populateAudioTwistDeck(state);
+    if (!deckRes.ok) return deckRes;
+    return finalizeAndShufflePot(state, { skipShuffle: true });
+  }
+
+  if (isInstantBingo) {
+    return startMusicBingoGame(state);
   }
 
   // Hitster Curated Decks & My Playlist skip song submission completely!
@@ -980,6 +1064,18 @@ export function getCurrentSlip(state) {
   if (state.gameVariant === "mr_white" && state.mrWhiteStyle !== "theme_bring") {
     return state.mrWhite.civilianSong || null;
   }
+  if (state.gameVariant === "prompt_showdown") {
+    const entries = state.showdown?.entries || [];
+    return entries[state.showdown?.listenIndex || 0] || null;
+  }
+  if (state.gameVariant === "audio_twist") {
+    const round = state.twist?.rounds?.[state.roundIndex];
+    return round?.trackA || null;
+  }
+  if (state.gameVariant === "music_bingo") {
+    const queue = state.bingo?.callQueue || [];
+    return queue[state.bingo?.callIndex || 0] || null;
+  }
   const idx = state.gameVariant === "mr_white" ? state.mrWhite.listenIndex : state.roundIndex;
   const slipId = state.potOrder[idx];
   if (!slipId) return null;
@@ -1125,16 +1221,38 @@ export function castVote(state, voterId, payload) {
       : null;
   const artistGuess = String(data.artistGuess ?? "").trim().slice(0, 80);
   const titleGuess = String(data.titleGuess ?? "").trim().slice(0, 80);
+  const guessA = String(data.guessA ?? "").trim().slice(0, 90);
+  const guessB = String(data.guessB ?? "").trim().slice(0, 90);
+  const entryId = String(data.entryId ?? "").trim().slice(0, 64);
 
-  const hasAnswer = Boolean(guessedId || yearGuess !== null || timelineSlot !== null);
+  const hasAnswer = Boolean(
+    guessedId ||
+      yearGuess !== null ||
+      timelineSlot !== null ||
+      entryId ||
+      (state.gameVariant === "audio_twist" && (artistGuess || titleGuess || guessA || guessB))
+  );
   if (hasAnswer) {
-    state.currentVotes[voterId] = guessedId || "hitster_locked";
+    state.currentVotes[voterId] =
+      entryId ||
+      guessedId ||
+      (state.gameVariant === "audio_twist" ? "twist_locked" : "hitster_locked");
   } else {
     delete state.currentVotes[voterId];
   }
 
   const now = Date.now();
-  const prevLocked = Boolean(prev.submittedAt && (prev.guessedPlayerId || prev.yearGuess !== null || prev.timelineSlot !== null));
+  const prevLocked = Boolean(
+    prev.submittedAt &&
+      (prev.guessedPlayerId ||
+        prev.yearGuess !== null ||
+        prev.timelineSlot !== null ||
+        prev.entryId ||
+        prev.titleGuess ||
+        prev.artistGuess ||
+        prev.guessA ||
+        prev.guessB)
+  );
   const fastEligible = prevLocked ? Boolean(prev.fastBonusEligible) : isFastBonusWindowOpen(state, now);
 
   const chipsLeft = state.doubleDownChips[voterId] ?? 0;
@@ -1146,6 +1264,9 @@ export function castVote(state, voterId, payload) {
     timelineSlot,
     artistGuess,
     titleGuess,
+    guessA,
+    guessB,
+    entryId,
     doubleDown: useDoubleDown,
     fastBonusEligible: Boolean(hasAnswer && fastEligible),
     submittedAt: now,
@@ -1942,10 +2063,72 @@ export function computeClubAwards(state) {
     }
   }
 
+  if (state.gameVariant === "prompt_showdown") {
+    const winCounts = {};
+    const voteTotals = {};
+    for (const r of state.roundHistory) {
+      if (r.type !== "prompt_showdown") continue;
+      for (const wid of r.winnerIds || []) winCounts[wid] = (winCounts[wid] || 0) + 1;
+      for (const e of r.entries || []) {
+        const v = (r.voteCounts || {})[e.id] || 0;
+        if (e.playerId) voteTotals[e.playerId] = (voteTotals[e.playerId] || 0) + v;
+      }
+    }
+    const topWinner = [...state.players].sort((a, b) => (winCounts[b.id] || 0) - (winCounts[a.id] || 0))[0];
+    if (topWinner && (winCounts[topWinner.id] || 0) > 0) {
+      awards.push({
+        title: "Vibe architect",
+        player: topWinner,
+        detail: `${winCounts[topWinner.id]} prompt ${winCounts[topWinner.id] === 1 ? "win" : "wins"}`,
+      });
+    }
+    const topVotes = [...state.players].sort((a, b) => (voteTotals[b.id] || 0) - (voteTotals[a.id] || 0))[0];
+    if (topVotes && (voteTotals[topVotes.id] || 0) > 0) {
+      awards.push({
+        title: "Crowd favorite",
+        player: topVotes,
+        detail: `${voteTotals[topVotes.id]} total ${voteTotals[topVotes.id] === 1 ? "vote" : "votes"} earned`,
+      });
+    }
+  }
+
+  if (state.gameVariant === "audio_twist") {
+    const doubleHits = {};
+    for (const r of state.roundHistory) {
+      if (r.type !== "audio_twist" || r.twistType !== "double") continue;
+      for (const v of r.voteBreakdown || []) {
+        if (v.matchedA && v.matchedB) {
+          doubleHits[v.voterId] = (doubleHits[v.voterId] || 0) + 1;
+        }
+      }
+    }
+    const mashupMaster = [...state.players].sort((a, b) => (doubleHits[b.id] || 0) - (doubleHits[a.id] || 0))[0];
+    if (mashupMaster && (doubleHits[mashupMaster.id] || 0) > 0) {
+      awards.push({
+        title: "Mashup decoder",
+        player: mashupMaster,
+        detail: `Nailed both tracks ${doubleHits[mashupMaster.id]}×`,
+      });
+    }
+  }
+
+  if (state.gameVariant === "music_bingo") {
+    const firstWin = (state.bingo?.winners || [])[0];
+    const firstWinner = firstWin ? getPlayerById(state, firstWin.playerId) : null;
+    if (firstWinner) {
+      awards.push({
+        title: "First to shout BINGO",
+        player: firstWinner,
+        detail: `Hit ${firstWin.patternLabel || "Bingo"} on track #${firstWin.callNumber}`,
+      });
+    }
+  }
+
   return awards;
 }
 
 export function resetForRematch(state) {
+  const base = createInitialState();
   state.phase = "lobby";
   state.slips = [];
   state.potOrder = [];
@@ -1962,7 +2145,10 @@ export function resetForRematch(state) {
   state.scores = {};
   state.doubleDownChips = {};
   state.timelines = {};
-  state.mrWhite = { ...createInitialState().mrWhite };
+  state.mrWhite = { ...base.mrWhite };
+  state.showdown = { ...base.showdown };
+  state.twist = { ...base.twist };
+  state.bingo = { ...base.bingo };
   for (const p of state.players) {
     ensurePlayerExtras(state, p.id);
   }
@@ -1977,6 +2163,39 @@ export function buildDemoForVariant(variant = "guilty_pot") {
 
   const names = variant === "mr_white" ? ["Sanne", "Bram", "Noor", "Daan", "Lotte"] : ["Sanne", "Bram", "Noor", "Daan"];
   const added = names.map((n) => addPlayer(s, n).player);
+
+  if (variant === "prompt_showdown") {
+    s.showdownRoundCount = 3;
+    startPromptShowdownGame(s);
+    const demoEntries = [
+      { title: "Eye of the Tiger", artist: "Survivor", releaseYear: 1982 },
+      { title: "Sandstorm", artist: "Darude", releaseYear: 1999 },
+      { title: "Don't Stop Me Now", artist: "Queen", releaseYear: 1978 },
+      { title: "Uptown Funk", artist: "Mark Ronson ft. Bruno Mars", releaseYear: 2014 },
+    ];
+    added.forEach((p, idx) => addSlipToPot(s, p.id, demoEntries[idx]));
+    beginShowdownListening(s);
+    return s;
+  }
+
+  if (variant === "audio_twist") {
+    s.twistSource = "random";
+    s.twistStyle = "mix";
+    s.twistRoundCount = 6;
+    populateAudioTwistDeck(s);
+    finalizeAndShufflePot(s, { skipShuffle: true });
+    return s;
+  }
+
+  if (variant === "music_bingo") {
+    s.bingoSource = "random";
+    s.bingoGridSize = 4;
+    s.bingoCardType = "songs";
+    s.bingoWinPattern = "line";
+    s.bingoBlindMode = true;
+    startMusicBingoGame(s);
+    return s;
+  }
 
   if (variant === "hitster") {
     s.hitsterSource = "random";
@@ -2025,4 +2244,993 @@ export function buildDemoForVariant(variant = "guilty_pot") {
   });
   finalizeAndShufflePot(s);
   return s;
+}
+
+/* ==========================================================================
+   MODE 4: PROMPT SHOWDOWN (Submit to a funny prompt -> Listen -> Vote!)
+   ========================================================================== */
+
+function pickNextShowdownPrompt(state, { allowCustom = false } = {}) {
+  const custom = allowCustom ? String(state.showdownCustomPrompt || "").trim() : "";
+  if (custom) {
+    state.showdownCustomPrompt = "";
+    return custom;
+  }
+  const used = new Set(state.showdown?.usedPrompts || []);
+  let pool = PROMPT_SHOWDOWN_PROMPTS.filter((p) => !used.has(p));
+  if (pool.length === 0) {
+    pool = [...PROMPT_SHOWDOWN_PROMPTS];
+    state.showdown.usedPrompts = [];
+  }
+  const chosen = pool[Math.floor(Math.random() * pool.length)];
+  state.showdown.usedPrompts = [...(state.showdown.usedPrompts || []), chosen];
+  return chosen;
+}
+
+export function startPromptShowdownGame(state) {
+  if (state.players.length < 2) {
+    return { ok: false, error: "Prompt Showdown needs at least 2 players." };
+  }
+  state.roundHistory = [];
+  state.scores = {};
+  state.doubleDownChips = {};
+  for (const p of state.players) {
+    state.scores[p.id] = 0;
+    state.doubleDownChips[p.id] = 2;
+  }
+  const total = Math.max(1, Math.min(12, Number(state.showdownRoundCount) || 5));
+  state.showdown = {
+    ...createInitialState().showdown,
+    roundNumber: 1,
+    totalRounds: total,
+    currentPrompt: "",
+    usedPrompts: [],
+  };
+  state.showdown.currentPrompt = pickNextShowdownPrompt(state, { allowCustom: true });
+  state.slips = [];
+  state.potOrder = [];
+  state.currentVotes = {};
+  state.currentVoteMeta = {};
+  state.collectPlayerIndex = 0;
+  state.collectPrivacyOpen = false;
+  state.phase = "round";
+  state.roundSubPhase = "showdown_submit";
+  state.roundStartedAt = null;
+  return { ok: true };
+}
+
+export function rerollShowdownPrompt(state, customPrompt = "") {
+  if (!state.showdown) return "";
+  const clean = String(customPrompt || "").trim();
+  const next = clean || pickNextShowdownPrompt(state, { allowCustom: false });
+  state.showdown.currentPrompt = next;
+  return next;
+}
+
+export function beginShowdownListening(state) {
+  if (state.slips.length === 0) {
+    return { ok: false, error: "At least 1 song needs to be submitted for this prompt." };
+  }
+  const shuffled = shuffleArray(state.slips.map((s) => ({ ...s })));
+  state.showdown.entries = shuffled;
+  state.showdown.listenIndex = 0;
+  state.showdown.lastWinnerIds = [];
+  state.showdown.lastVoteCounts = {};
+  state.potOrder = shuffled.map((e) => e.id);
+  state.currentVotes = {};
+  state.currentVoteMeta = {};
+  state.roundSubPhase = "showdown_listen";
+  state.roundStartedAt = null;
+  return { ok: true };
+}
+
+export function advanceShowdownListen(state) {
+  const entries = state.showdown?.entries || [];
+  if ((state.showdown?.listenIndex || 0) + 1 < entries.length) {
+    state.showdown.listenIndex += 1;
+    return true;
+  }
+  startShowdownVoting(state);
+  return false;
+}
+
+export function startShowdownVoting(state) {
+  state.roundSubPhase = "showdown_vote";
+  state.roundStartedAt = Date.now();
+  state.currentVotes = {};
+  state.currentVoteMeta = {};
+  state.secretVoterIndex = 0;
+  state.secretVoterOpen = false;
+}
+
+export function revealShowdownRound(state) {
+  const entries = state.showdown?.entries || [];
+  const voteCounts = {};
+  for (const e of entries) voteCounts[e.id] = 0;
+
+  const entryById = new Map(entries.map((e) => [e.id, e]));
+  for (const voter of state.players) {
+    const meta = state.currentVoteMeta[voter.id] || {};
+    const entryId = meta.entryId || state.currentVotes[voter.id] || "";
+    const entry = entryById.get(entryId);
+    if (!entry || entry.playerId === voter.id) continue; // Disallow self-vote
+    voteCounts[entry.id] = (voteCounts[entry.id] || 0) + 1;
+  }
+
+  let maxVotes = 0;
+  for (const c of Object.values(voteCounts)) {
+    if (c > maxVotes) maxVotes = c;
+  }
+  const winningEntryIds =
+    maxVotes > 0 ? entries.filter((e) => voteCounts[e.id] === maxVotes).map((e) => e.id) : [];
+  const winnerPlayerIds = winningEntryIds
+    .map((id) => entryById.get(id)?.playerId)
+    .filter(Boolean);
+
+  const pointDeltas = {};
+  for (const p of state.players) {
+    ensurePlayerExtras(state, p.id);
+    pointDeltas[p.id] = 0;
+  }
+
+  // +2 points per vote received, +1 champion bonus to top pick(s)
+  for (const e of entries) {
+    if (!e.playerId) continue;
+    const v = voteCounts[e.id] || 0;
+    pointDeltas[e.playerId] = (pointDeltas[e.playerId] || 0) + v * 2;
+    if (winningEntryIds.includes(e.id)) {
+      pointDeltas[e.playerId] += 1;
+    }
+  }
+
+  const voteBreakdown = [];
+  for (const voter of state.players) {
+    const meta = state.currentVoteMeta[voter.id] || {};
+    const pickedId = meta.entryId || state.currentVotes[voter.id] || "";
+    const pickedEntry = entryById.get(pickedId) || null;
+    const validPick = Boolean(pickedEntry && pickedEntry.playerId !== voter.id);
+    const pickedWinner = validPick && winningEntryIds.includes(pickedId);
+    const chipsLeft = state.doubleDownChips[voter.id] ?? 0;
+    let usedDoubleDown = false;
+    let ddDelta = 0;
+    if (state.doubleDownEnabled && meta.doubleDown && validPick && chipsLeft > 0) {
+      usedDoubleDown = true;
+      state.doubleDownChips[voter.id] = Math.max(0, chipsLeft - 1);
+      ddDelta = pickedWinner ? 2 : -1;
+      pointDeltas[voter.id] += ddDelta;
+    }
+    const myEntry = entries.find((e) => e.playerId === voter.id) || null;
+    const votesReceived = myEntry ? voteCounts[myEntry.id] || 0 : 0;
+    voteBreakdown.push({
+      voterId: voter.id,
+      entryId: validPick ? pickedId : "",
+      isOwner: false,
+      isCorrect: pickedWinner || winnerPlayerIds.includes(voter.id),
+      votesReceived,
+      wonPrompt: winnerPlayerIds.includes(voter.id),
+      usedDoubleDown,
+      ddDelta,
+      totalDelta: pointDeltas[voter.id] || 0,
+    });
+  }
+
+  for (const [pid, delta] of Object.entries(pointDeltas)) {
+    state.scores[pid] = Math.max(0, (state.scores[pid] || 0) + delta);
+  }
+
+  state.showdown.lastWinnerIds = winnerPlayerIds;
+  state.showdown.lastVoteCounts = voteCounts;
+
+  const record = {
+    type: "prompt_showdown",
+    roundNumber: state.showdown.roundNumber,
+    prompt: state.showdown.currentPrompt,
+    entries: entries.map((e) => ({ ...e })),
+    voteCounts,
+    winningEntryIds,
+    winnerIds: winnerPlayerIds,
+    voteBreakdown,
+    pointDeltas,
+  };
+  state.roundHistory.push(record);
+  state.roundSubPhase = "showdown_reveal";
+  return record;
+}
+
+export function advanceShowdownRound(state) {
+  if ((state.showdown?.roundNumber || 0) >= (state.showdown?.totalRounds || 5)) {
+    state.phase = "finished";
+    return false;
+  }
+  state.showdown.roundNumber += 1;
+  state.showdown.currentPrompt = pickNextShowdownPrompt(state, { allowCustom: true });
+  state.showdown.entries = [];
+  state.showdown.listenIndex = 0;
+  state.showdown.lastWinnerIds = [];
+  state.showdown.lastVoteCounts = {};
+  state.slips = [];
+  state.potOrder = [];
+  state.currentVotes = {};
+  state.currentVoteMeta = {};
+  state.collectPlayerIndex = 0;
+  state.collectPrivacyOpen = false;
+  state.roundSubPhase = "showdown_submit";
+  state.roundStartedAt = null;
+  return true;
+}
+
+/* ==========================================================================
+   SHARED MULTI-PLAYLIST POOL HELPER (Used by Audio Twist & Music Bingo)
+   ========================================================================== */
+
+export function mergePlaylistsTracks(playlists = []) {
+  const merged = [];
+  const seen = new Set();
+  for (const pl of playlists || []) {
+    const plName = pl.name || "Playlist";
+    for (const t of pl.tracks || []) {
+      const title = String(t.title || "").trim();
+      const artist = String(t.artist || "").trim();
+      if (!title || !artist) continue;
+      const key = getTrackKey({ title, artist });
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({
+        ...t,
+        title,
+        artist,
+        playlistName: t.playlistName || plName,
+      });
+    }
+  }
+  return merged;
+}
+
+function filterCuratedDeckByEraAndGenre(genres = [], eras = []) {
+  return RANDOM_HITSTER_DECK.filter((track) => {
+    if (genres.length > 0) {
+      const trackGenres = Array.isArray(track.genres) ? track.genres : [];
+      if (!genres.some((g) => trackGenres.includes(g))) return false;
+    }
+    if (eras.length > 0) {
+      const eraId = getEraIdForYear(track.releaseYear);
+      if (!eras.includes(eraId)) return false;
+    }
+    return true;
+  });
+}
+
+function buildFilterDeckLabel(genres = [], eras = []) {
+  const genreLabels = genres
+    .map((id) => HITSTER_GENRES.find((g) => g.id === id)?.label)
+    .filter(Boolean);
+  const eraLabels = eras
+    .map((id) => HITSTER_ERAS.find((e) => e.id === id)?.label)
+    .filter(Boolean);
+  if (genreLabels.length === 0 && eraLabels.length === 0) return "All Hits (1960s–2020s)";
+  const parts = [];
+  if (genreLabels.length > 0) parts.push(genreLabels.join(" + "));
+  if (eraLabels.length > 0) parts.push(eraLabels.join(", "));
+  return parts.join(" · ");
+}
+
+/* ==========================================================================
+   MODE 5: AUDIO TWIST (Reverse Track / Speed-Pitch Warp / Double Track / Mix)
+   ========================================================================== */
+
+export function getAudioTwistPool(state) {
+  if (state.twistSource === "playlist") {
+    return mergePlaylistsTracks(state.twistPlaylists);
+  }
+  if (state.twistSource === "players") {
+    return Array.isArray(state.slips) ? state.slips : [];
+  }
+  return filterCuratedDeckByEraAndGenre(state.twistGenres || [], state.twistEras || []);
+}
+
+export function getAudioTwistDeckLabel(state) {
+  if (state.twistSource === "players") return "Club Player Picks";
+  if (state.twistSource === "playlist") {
+    const names = (state.twistPlaylists || []).map((p) => p.name).filter(Boolean);
+    if (names.length === 0) return "No playlist loaded";
+    if (names.length === 1) return names[0];
+    return `${names.slice(0, 2).join(" + ")}${names.length > 2 ? ` +${names.length - 2}` : ""}`;
+  }
+  return buildFilterDeckLabel(state.twistGenres || [], state.twistEras || []);
+}
+
+export function getAudioTwistStyleLabel(style) {
+  if (style === "reverse") return "Reverse Track";
+  if (style === "warp") return "Speed / Pitch Warp";
+  if (style === "double") return "Double Track";
+  return "Chaos Mix";
+}
+
+export function getCurrentTwistRound(state) {
+  return state.twist?.rounds?.[state.roundIndex] || null;
+}
+
+export function populateAudioTwistDeck(state) {
+  const pool = shuffleArray(getAudioTwistPool(state));
+  const minNeeded = state.twistStyle === "double" ? 4 : 3;
+  if (pool.length < minNeeded) {
+    return {
+      ok: false,
+      error:
+        state.twistSource === "playlist"
+          ? `Load a playlist with at least ${minNeeded} tracks to start Audio Twist.`
+          : `Need at least ${minNeeded} songs for Audio Twist. Broaden your filter or add more songs.`,
+    };
+  }
+
+  const desiredRounds =
+    state.twistSource === "players"
+      ? state.twistStyle === "double"
+        ? Math.max(1, Math.floor(pool.length / 2))
+        : pool.length
+      : Math.max(4, Math.min(20, Number(state.twistRoundCount) || 8));
+
+  const twistOrder = ["reverse", "warp", "double"];
+  const rounds = [];
+  let cursor = 0;
+
+  const toTrackObj = (t) => ({
+    id: t.id || uid("twt"),
+    playerId: t.playerId || null,
+    title: t.title,
+    artist: t.artist,
+    album: t.album || "",
+    artwork: t.artwork || "",
+    releaseYear: t.releaseYear || null,
+    spotifyId: t.spotifyId || "",
+    spotifyUri: t.spotifyUri || (t.spotifyId ? `spotify:track:${t.spotifyId}` : ""),
+    spotifyUrl: t.spotifyUrl || (t.spotifyId ? `https://open.spotify.com/track/${t.spotifyId}` : ""),
+    previewUrl: t.previewUrl || "",
+    playlistName: t.playlistName || "",
+  });
+
+  for (let i = 0; i < desiredRounds; i++) {
+    let twistType = state.twistStyle === "mix" ? twistOrder[i % twistOrder.length] : state.twistStyle;
+    const remaining = pool.length - cursor;
+    if (remaining <= 0) break;
+    if (twistType === "double" && remaining < 2) {
+      if (state.twistStyle === "mix") twistType = "reverse";
+      else break;
+    }
+
+    const trackA = toTrackObj(pool[cursor++]);
+    const trackB = twistType === "double" ? toTrackObj(pool[cursor++]) : null;
+    const warpDirection =
+      state.twistWarpDirection === "fast" || state.twistWarpDirection === "slow"
+        ? state.twistWarpDirection
+        : Math.random() < 0.5
+          ? "fast"
+          : "slow";
+
+    rounds.push({
+      id: uid("twr"),
+      twistType,
+      warpDirection,
+      trackA,
+      trackB,
+    });
+  }
+
+  if (rounds.length === 0) {
+    return { ok: false, error: "Could not build Audio Twist rounds from the selected songs." };
+  }
+
+  state.twist = {
+    rounds,
+    deckLabel: getAudioTwistDeckLabel(state),
+  };
+  // Mirror trackA into slips/potOrder so existing pot_ready / roundIndex / playlist export work seamlessly!
+  state.slips = rounds.map((r) => r.trackA);
+  state.potOrder = rounds.map((r) => r.trackA.id);
+  return { ok: true, count: rounds.length };
+}
+
+function matchesTrackGuess(guessRaw, track) {
+  if (!guessRaw || !track) return false;
+  const clean = String(guessRaw).trim();
+  if (clean.length < 2) return false;
+  if (isFuzzyMusicMatch(clean, track.title)) return true;
+
+  const artistParts = String(track.artist || "")
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\bwith\b/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if ([track.artist, ...artistParts].some((a) => isFuzzyMusicMatch(clean, a))) return true;
+
+  const combined = `${track.title} ${track.artist}`;
+  if (isFuzzyMusicMatch(clean, combined)) return true;
+
+  const parts = clean.split(/\s*[-–—]\s*|\s+by\s+/i).map((s) => s.trim()).filter(Boolean);
+  for (const part of parts) {
+    if (isFuzzyMusicMatch(part, track.title)) return true;
+  }
+  return false;
+}
+
+export function revealTwistRound(state) {
+  const round = getCurrentTwistRound(state);
+  if (!round) return null;
+
+  const isDouble = round.twistType === "double" && round.trackB;
+  const pointDeltas = {};
+  for (const p of state.players) {
+    ensurePlayerExtras(state, p.id);
+    pointDeltas[p.id] = 0;
+  }
+
+  let correctGuessers = 0;
+  const voteBreakdown = [];
+
+  for (const voter of state.players) {
+    const meta = state.currentVoteMeta[voter.id] || {};
+    const chipsLeft = state.doubleDownChips[voter.id] ?? 0;
+    const hasSubmission = Boolean(state.currentVotes[voter.id]);
+
+    let basePoints = 0;
+    let isCorrect = false;
+    let artistMatched = false;
+    let titleMatched = false;
+    let matchedA = false;
+    let matchedB = false;
+    let speedBonus = false;
+    let usedDoubleDown = false;
+    let ddDelta = 0;
+
+    if (isDouble) {
+      const g1 = String(meta.guessA || "").trim();
+      const g2 = String(meta.guessB || "").trim();
+      // Best order-independent assignment between (g1, g2) and (trackA, trackB)
+      const opt1A = matchesTrackGuess(g1, round.trackA);
+      const opt1B = matchesTrackGuess(g2, round.trackB);
+      const score1 = (opt1A ? 1 : 0) + (opt1B ? 1 : 0);
+
+      const opt2B = matchesTrackGuess(g1, round.trackB);
+      const opt2A = matchesTrackGuess(g2, round.trackA);
+      const score2 = (opt2A ? 1 : 0) + (opt2B ? 1 : 0);
+
+      if (score2 > score1) {
+        matchedA = opt2A;
+        matchedB = opt2B;
+      } else {
+        matchedA = opt1A;
+        matchedB = opt1B;
+      }
+
+      if (matchedA && matchedB) {
+        basePoints = 5;
+        isCorrect = true;
+      } else if (matchedA || matchedB) {
+        basePoints = 2;
+        isCorrect = true;
+      }
+    } else {
+      const bonus = evaluateHitsterBonusGuess(round.trackA, meta.artistGuess, meta.titleGuess);
+      titleMatched = bonus.titleMatched;
+      artistMatched = bonus.artistMatched;
+
+      // Also allow someone who typed "Title - Artist" or only the title into either box
+      if (!titleMatched && meta.titleGuess && isFuzzyMusicMatch(meta.titleGuess, `${round.trackA.title} ${round.trackA.artist}`)) {
+        titleMatched = true;
+      }
+      if (!titleMatched && meta.titleGuess) {
+        const splitParts = meta.titleGuess.split(/\s*[-–—]\s*|\s+by\s+/i).map((s) => s.trim()).filter(Boolean);
+        for (const p of splitParts) {
+          if (isFuzzyMusicMatch(p, round.trackA.title)) titleMatched = true;
+        }
+      }
+
+      if (titleMatched && artistMatched) {
+        basePoints = 4;
+        isCorrect = true;
+      } else if (titleMatched) {
+        basePoints = 2;
+        isCorrect = true;
+      } else if (artistMatched) {
+        basePoints = 1;
+        isCorrect = true;
+      }
+    }
+
+    if (isCorrect) correctGuessers++;
+    if (isCorrect && state.timerSeconds > 0 && meta.fastBonusEligible) {
+      speedBonus = true;
+      basePoints += 1;
+    }
+
+    if (state.doubleDownEnabled && meta.doubleDown && hasSubmission && chipsLeft > 0) {
+      usedDoubleDown = true;
+      state.doubleDownChips[voter.id] = Math.max(0, chipsLeft - 1);
+      ddDelta = isCorrect ? 2 : -1;
+    }
+
+    const totalDelta = basePoints + ddDelta;
+    pointDeltas[voter.id] += totalDelta;
+
+    voteBreakdown.push({
+      voterId: voter.id,
+      isOwner: false,
+      isCorrect,
+      titleGuess: meta.titleGuess || "",
+      artistGuess: meta.artistGuess || "",
+      guessA: meta.guessA || "",
+      guessB: meta.guessB || "",
+      titleMatched,
+      artistMatched,
+      matchedA,
+      matchedB,
+      speedBonus,
+      usedDoubleDown,
+      manualBonus: 0,
+      totalDelta,
+    });
+  }
+
+  for (const [pid, delta] of Object.entries(pointDeltas)) {
+    state.scores[pid] = Math.max(0, (state.scores[pid] || 0) + delta);
+  }
+
+  const record = {
+    type: "audio_twist",
+    twistType: round.twistType,
+    warpDirection: round.warpDirection,
+    roundNumber: state.roundIndex + 1,
+    title: round.trackA.title,
+    artist: round.trackA.artist,
+    artwork: round.trackA.artwork,
+    releaseYear: round.trackA.releaseYear,
+    spotifyId: round.trackA.spotifyId,
+    spotifyUrl: round.trackA.spotifyUrl,
+    trackA: { ...round.trackA },
+    trackB: round.trackB ? { ...round.trackB } : null,
+    voteBreakdown,
+    pointDeltas,
+    correctGuessers,
+  };
+
+  state.roundHistory.push(record);
+  state.roundSubPhase = "reveal";
+  return record;
+}
+
+export function adjustTwistManualPoints(state, voterId, delta) {
+  const latest = state.roundHistory[state.roundHistory.length - 1];
+  if (!latest || latest.type !== "audio_twist") return;
+  const entry = (latest.voteBreakdown || []).find((v) => v.voterId === voterId);
+  if (!entry) return;
+  entry.manualBonus = (entry.manualBonus || 0) + delta;
+  entry.totalDelta = (entry.totalDelta || 0) + delta;
+  if (entry.totalDelta > 0) entry.isCorrect = true;
+  latest.pointDeltas[voterId] = (latest.pointDeltas[voterId] || 0) + delta;
+  state.scores[voterId] = Math.max(0, (state.scores[voterId] || 0) + delta);
+}
+
+/* ==========================================================================
+   MODE 6: MUSIC BINGO (Multi-Playlist Compatible + Live Interactive Cards!)
+   ========================================================================== */
+
+export function getBingoPool(state) {
+  if (state.bingoSource === "playlist") {
+    return mergePlaylistsTracks(state.bingoPlaylists);
+  }
+  if (state.bingoSource === "players") {
+    return Array.isArray(state.slips) ? state.slips : [];
+  }
+  return filterCuratedDeckByEraAndGenre(state.bingoGenres || [], state.bingoEras || []);
+}
+
+export function getBingoPoolLabel(state) {
+  if (state.bingoSource === "players") return "Club Player Drops";
+  if (state.bingoSource === "playlist") {
+    const names = (state.bingoPlaylists || []).map((p) => p.name).filter(Boolean);
+    if (names.length === 0) return "No playlists added yet";
+    if (names.length === 1) return names[0];
+    return `${names.slice(0, 2).join(" + ")}${names.length > 2 ? ` +${names.length - 2} more` : ""}`;
+  }
+  return buildFilterDeckLabel(state.bingoGenres || [], state.bingoEras || []);
+}
+
+export function getBingoRequiredItemCount(gridSize = 4) {
+  const n = Number(gridSize) || 4;
+  return n === 5 ? 24 : n * n; // 5x5 has a FREE center square -> 24 items needed
+}
+
+export function getBingoTrackMatchKey(track, cardType = "songs") {
+  if (!track) return "";
+  if (cardType === "artists") {
+    const primary = String(track.artist || "")
+      .split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0]
+      .trim()
+      .toLowerCase();
+    return `artist::${primary}`;
+  }
+  return `song::${getTrackKey(track)}`;
+}
+
+export function getBingoUniqueSquaresFromPool(pool, cardType = "songs") {
+  const items = [];
+  const seen = new Set();
+  for (const t of pool || []) {
+    const key = getBingoTrackMatchKey(t, cardType);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const primaryArtist = String(t.artist || "")
+      .split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0]
+      .trim();
+    items.push({
+      key,
+      title: cardType === "artists" ? primaryArtist || t.artist : t.title,
+      artist: cardType === "artists" ? t.playlistName || "Artist" : t.artist,
+      playlistName: t.playlistName || "",
+    });
+  }
+  return items;
+}
+
+export function getBingoPatternLabel(pattern) {
+  if (pattern === "two_lines") return "2 Lines";
+  if (pattern === "full_house") return "Full House";
+  return "1 Line";
+}
+
+export function getBingoCompletedLines(gridSize, markedIndices) {
+  const n = Number(gridSize) || 4;
+  const marked = new Set(markedIndices || []);
+  const lines = [];
+
+  // Horizontal rows
+  for (let r = 0; r < n; r++) {
+    const row = [];
+    for (let c = 0; c < n; c++) row.push(r * n + c);
+    if (row.every((idx) => marked.has(idx))) lines.push(row);
+  }
+  // Vertical columns
+  for (let c = 0; c < n; c++) {
+    const col = [];
+    for (let r = 0; r < n; r++) col.push(r * n + c);
+    if (col.every((idx) => marked.has(idx))) lines.push(col);
+  }
+  // Diagonals
+  const d1 = [];
+  const d2 = [];
+  for (let i = 0; i < n; i++) {
+    d1.push(i * n + i);
+    d2.push(i * n + (n - 1 - i));
+  }
+  if (d1.every((idx) => marked.has(idx))) lines.push(d1);
+  if (d2.every((idx) => marked.has(idx))) lines.push(d2);
+
+  return lines;
+}
+
+export function hasPlayerCompletedBingoPattern(state, playerId) {
+  const bingo = state.bingo;
+  if (!bingo) return false;
+  const n = Number(state.bingoGridSize) || 4;
+  const marks = bingo.marks?.[playerId] || [];
+  const totalCells = n * n;
+  if (state.bingoWinPattern === "full_house") {
+    return new Set(marks).size >= totalCells;
+  }
+  const lines = getBingoCompletedLines(n, marks);
+  if (state.bingoWinPattern === "two_lines") {
+    return lines.length >= 2;
+  }
+  return lines.length >= 1;
+}
+
+function generateSingleBingoCard(uniqueSquares, gridSize) {
+  const n = Number(gridSize) || 4;
+  const needed = getBingoRequiredItemCount(n);
+  const picked = shuffleArray(uniqueSquares).slice(0, needed);
+  const hasFreeCenter = n === 5;
+  const centerIdx = hasFreeCenter ? 12 : -1;
+
+  const cells = [];
+  let cursor = 0;
+  for (let i = 0; i < n * n; i++) {
+    if (i === centerIdx) {
+      cells.push({
+        index: i,
+        key: "__FREE__",
+        title: "FREE",
+        artist: "Bonus square",
+        isFree: true,
+        playlistName: "",
+      });
+    } else {
+      const sq = picked[cursor++];
+      cells.push({
+        index: i,
+        key: sq.key,
+        title: sq.title,
+        artist: sq.artist,
+        isFree: false,
+        playlistName: sq.playlistName || "",
+      });
+    }
+  }
+  return cells;
+}
+
+export function ensurePlayerBingoCard(state, playerId) {
+  if (!state.bingo || !Array.isArray(state.bingo.callQueue) || state.bingo.callQueue.length === 0) return;
+  if (Array.isArray(state.bingo.cards?.[playerId]) && state.bingo.cards[playerId].length > 0) return;
+  const uniqueSquares = getBingoUniqueSquaresFromPool(state.bingo.callQueue, state.bingoCardType);
+  const n = Number(state.bingoGridSize) || 4;
+  if (uniqueSquares.length < getBingoRequiredItemCount(n)) return;
+  state.bingo.cards[playerId] = generateSingleBingoCard(uniqueSquares, n);
+  state.bingo.marks[playerId] = n === 5 ? [12] : [];
+}
+
+export function startMusicBingoGame(state) {
+  if (state.players.length < 1) {
+    return { ok: false, error: "Add at least 1 player to start Music Bingo." };
+  }
+  const pool = getBingoPool(state);
+  const gridSize = [3, 4, 5].includes(Number(state.bingoGridSize)) ? Number(state.bingoGridSize) : 4;
+  const cardType = state.bingoCardType === "artists" ? "artists" : "songs";
+  const required = getBingoRequiredItemCount(gridSize);
+  const uniqueSquares = getBingoUniqueSquaresFromPool(pool, cardType);
+
+  if (uniqueSquares.length < required) {
+    const noun = cardType === "artists" ? "unique artists" : "unique tracks";
+    return {
+      ok: false,
+      error: `${gridSize}×${gridSize} Music Bingo needs at least ${required} ${noun} (currently ${uniqueSquares.length}). Add another playlist, switch to 3×3, or switch to Songs.`,
+    };
+  }
+
+  // Cap call queue to 75 tracks max so every card square has a great chance of being called quickly!
+  // Make sure every square dealt onto any player's card is included in the callQueue!
+  const poolShuffled = shuffleArray(pool);
+  const subsetSquares = uniqueSquares.length > 50 ? shuffleArray(uniqueSquares).slice(0, 50) : uniqueSquares;
+  const subsetKeySet = new Set(subsetSquares.map((sq) => sq.key));
+
+  // Build cards from subsetSquares
+  const cards = {};
+  const marks = {};
+  for (const p of state.players) {
+    ensurePlayerExtras(state, p.id);
+    state.scores[p.id] = 0;
+    cards[p.id] = generateSingleBingoCard(subsetSquares, gridSize);
+    marks[p.id] = gridSize === 5 ? [12] : [];
+  }
+
+  // Build callQueue covering every key in subsetKeySet (1 representative track per key if artist mode, or all tracks in subset)
+  const queueTracks = [];
+  const usedKeys = new Set();
+  for (const t of poolShuffled) {
+    const key = getBingoTrackMatchKey(t, cardType);
+    if (!subsetKeySet.has(key)) continue;
+    if (cardType === "artists" && usedKeys.has(key)) continue;
+    usedKeys.add(key);
+    queueTracks.push({
+      id: t.id || uid("bng"),
+      key,
+      title: t.title,
+      artist: t.artist,
+      album: t.album || "",
+      artwork: t.artwork || "",
+      releaseYear: t.releaseYear || null,
+      spotifyId: t.spotifyId || "",
+      spotifyUri: t.spotifyUri || (t.spotifyId ? `spotify:track:${t.spotifyId}` : ""),
+      spotifyUrl: t.spotifyUrl || (t.spotifyId ? `https://open.spotify.com/track/${t.spotifyId}` : ""),
+      previewUrl: t.previewUrl || "",
+      playlistName: t.playlistName || "",
+    });
+  }
+
+  const callQueue = shuffleArray(queueTracks);
+  const firstCall = callQueue[0];
+
+  state.roundHistory = [];
+  state.slips = callQueue;
+  state.potOrder = callQueue.map((c) => c.id);
+  state.bingo = {
+    poolLabel: getBingoPoolLabel(state),
+    callQueue,
+    callIndex: 0,
+    calledKeys: firstCall ? [firstCall.key] : [],
+    currentRevealed: !state.bingoBlindMode,
+    cards,
+    marks,
+    winners: [],
+    lastFalseSquares: {},
+    lastEvent: null,
+  };
+
+  state.phase = "round";
+  state.roundSubPhase = "bingo_play";
+  state.roundIndex = 0;
+  state.roundStartedAt = Date.now();
+  return { ok: true, trackCount: callQueue.length };
+}
+
+export function toggleBingoMark(state, playerId, cellIndex) {
+  const bingo = state.bingo;
+  if (!bingo || !bingo.cards?.[playerId]) return false;
+  const idx = Number(cellIndex);
+  const card = bingo.cards[playerId];
+  if (!Number.isInteger(idx) || idx < 0 || idx >= card.length) return false;
+  if (card[idx]?.isFree) return true; // Center FREE square stays marked
+
+  const current = new Set(bingo.marks[playerId] || []);
+  if (current.has(idx)) current.delete(idx);
+  else current.add(idx);
+  bingo.marks[playerId] = [...current].sort((a, b) => a - b);
+
+  if (bingo.lastFalseSquares?.[playerId]) {
+    bingo.lastFalseSquares[playerId] = bingo.lastFalseSquares[playerId].filter((i) => i !== idx);
+  }
+  return true;
+}
+
+export function revealCurrentBingoTrack(state) {
+  if (!state.bingo) return;
+  state.bingo.currentRevealed = true;
+}
+
+export function advanceBingoCall(state) {
+  const bingo = state.bingo;
+  if (!bingo || !Array.isArray(bingo.callQueue)) return false;
+  if (bingo.callIndex + 1 >= bingo.callQueue.length) {
+    finishMusicBingoGame(state);
+    return false;
+  }
+  bingo.callIndex += 1;
+  state.roundIndex = bingo.callIndex;
+  const nextTrack = bingo.callQueue[bingo.callIndex];
+  if (nextTrack && !bingo.calledKeys.includes(nextTrack.key)) {
+    bingo.calledKeys.push(nextTrack.key);
+  }
+  bingo.currentRevealed = !state.bingoBlindMode;
+  bingo.lastEvent = null;
+  state.roundStartedAt = Date.now();
+  return true;
+}
+
+export function claimMusicBingo(state, playerId) {
+  const bingo = state.bingo;
+  if (!bingo || !bingo.cards?.[playerId]) {
+    return { ok: false, error: "No active Bingo card found." };
+  }
+  if ((bingo.winners || []).some((w) => w.playerId === playerId)) {
+    return { ok: false, error: "You already won Bingo this game!" };
+  }
+
+  const n = Number(state.bingoGridSize) || 4;
+  const card = bingo.cards[playerId];
+  const marks = bingo.marks[playerId] || [];
+  const calledSet = new Set(bingo.calledKeys || []);
+
+  if (!hasPlayerCompletedBingoPattern(state, playerId)) {
+    return {
+      ok: false,
+      error: `Complete ${getBingoPatternLabel(state.bingoWinPattern)} on your card first!`,
+    };
+  }
+
+  let requiredCells = [];
+  if (state.bingoWinPattern === "full_house") {
+    requiredCells = card.map((c) => c.index);
+  } else {
+    const lines = getBingoCompletedLines(n, marks);
+    const verifiedLines = lines.filter((line) =>
+      line.every((idx) => card[idx]?.isFree || calledSet.has(card[idx]?.key))
+    );
+    const neededLines = state.bingoWinPattern === "two_lines" ? 2 : 1;
+
+    if (verifiedLines.length >= neededLines) {
+      const winCellSet = new Set();
+      verifiedLines.slice(0, neededLines).forEach((l) => l.forEach((idx) => winCellSet.add(idx)));
+      requiredCells = [...winCellSet];
+    } else {
+      // Find false (uncalled) squares inside their completed lines
+      const falseSet = new Set();
+      for (const line of lines) {
+        for (const idx of line) {
+          if (!card[idx]?.isFree && !calledSet.has(card[idx]?.key)) {
+            falseSet.add(idx);
+          }
+        }
+      }
+      const falseCells = [...falseSet];
+      bingo.lastFalseSquares[playerId] = falseCells;
+      // Unmark uncalled false squares so player can keep playing honestly!
+      bingo.marks[playerId] = marks.filter((idx) => !falseSet.has(idx));
+      const player = getPlayerById(state, playerId);
+      bingo.lastEvent = {
+        type: "false_bingo",
+        playerId,
+        message: `False Bingo from ${player?.name || "a player"}! ${falseCells.length} marked ${falseCells.length === 1 ? "track hasn't" : "tracks haven't"} played yet.`,
+        ts: Date.now(),
+      };
+      return { ok: true, valid: false, falseCells };
+    }
+  }
+
+  // For full_house, double-check all cells
+  if (state.bingoWinPattern === "full_house") {
+    const falseCells = requiredCells.filter((idx) => !card[idx]?.isFree && !calledSet.has(card[idx]?.key));
+    if (falseCells.length > 0) {
+      bingo.lastFalseSquares[playerId] = falseCells;
+      bingo.marks[playerId] = marks.filter((idx) => !falseCells.includes(idx));
+      const player = getPlayerById(state, playerId);
+      bingo.lastEvent = {
+        type: "false_bingo",
+        playerId,
+        message: `False Full House from ${player?.name || "a player"}! ${falseCells.length} track(s) haven't played yet.`,
+        ts: Date.now(),
+      };
+      return { ok: true, valid: false, falseCells };
+    }
+  }
+
+  const rank = (bingo.winners || []).length + 1;
+  const bonusPoints = rank === 1 ? 10 : rank === 2 ? 6 : rank === 3 ? 4 : 3;
+  ensurePlayerExtras(state, playerId);
+  state.scores[playerId] = (state.scores[playerId] || 0) + bonusPoints;
+
+  const player = getPlayerById(state, playerId);
+  const winner = {
+    playerId,
+    playerName: player?.name || "Player",
+    rank,
+    pattern: state.bingoWinPattern,
+    patternLabel: getBingoPatternLabel(state.bingoWinPattern),
+    callNumber: (bingo.callIndex || 0) + 1,
+    points: bonusPoints,
+    winningCells: requiredCells,
+  };
+  bingo.winners.push(winner);
+  bingo.lastFalseSquares[playerId] = [];
+  bingo.lastEvent = {
+    type: "bingo_win",
+    playerId,
+    message: `BINGO! ${winner.playerName} completed ${winner.patternLabel} (#${rank}, +${bonusPoints} pts)!`,
+    ts: Date.now(),
+  };
+  return { ok: true, valid: true, winner };
+}
+
+export function finishMusicBingoGame(state) {
+  const bingo = state.bingo;
+  if (bingo && Array.isArray(bingo.callQueue)) {
+    const calledSet = new Set(bingo.calledKeys || []);
+    const played = bingo.callQueue.slice(0, (bingo.callIndex || 0) + 1);
+
+    // Award +1 pt per verified daubed square on top of Bingo bonuses
+    for (const p of state.players) {
+      ensurePlayerExtras(state, p.id);
+      const card = bingo.cards?.[p.id] || [];
+      const marks = new Set(bingo.marks?.[p.id] || []);
+      let verifiedHits = 0;
+      for (const cell of card) {
+        if (!cell.isFree && marks.has(cell.index) && calledSet.has(cell.key)) {
+          verifiedHits++;
+        }
+      }
+      state.scores[p.id] = (state.scores[p.id] || 0) + verifiedHits;
+    }
+
+    state.roundHistory = played.map((t, idx) => ({
+      type: "music_bingo",
+      roundNumber: idx + 1,
+      title: t.title,
+      artist: t.artist,
+      artwork: t.artwork,
+      releaseYear: t.releaseYear,
+      spotifyId: t.spotifyId,
+      spotifyUrl: t.spotifyUrl,
+      playlistName: t.playlistName || "",
+      voteBreakdown: [],
+      pointDeltas: {},
+    }));
+  }
+  state.phase = "finished";
 }
