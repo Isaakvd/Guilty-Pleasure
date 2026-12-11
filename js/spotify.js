@@ -864,28 +864,77 @@ function mapItunesResults(items) {
     }));
 }
 
+function searchDeezerJsonp(query, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    const cbName = `__gtDz_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    let settled = false;
+    const script = document.createElement("script");
+
+    const finish = (tracks) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      try { delete window[cbName]; } catch { window[cbName] = undefined; }
+      script.remove();
+      resolve(tracks);
+    };
+
+    const timer = window.setTimeout(() => finish([]), timeoutMs);
+
+    window[cbName] = (payload) => {
+      const items = Array.isArray(payload?.data) ? payload.data : [];
+      const mapped = items
+        .filter((item) => item?.title && item?.artist?.name)
+        .map((item) => ({
+          title: item.title,
+          artist: item.artist.name,
+          album: item.album?.title || "",
+          artwork: item.album?.cover_medium || item.album?.cover || "",
+          releaseYear: null,
+          previewUrl: item.preview || "",
+          durationMs: (item.duration || 0) * 1000,
+          source: "deezer",
+        }));
+      finish(mapped);
+    };
+
+    script.onerror = () => finish([]);
+    script.src = `https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=8&output=jsonp&callback=${cbName}`;
+    document.head.appendChild(script);
+  });
+}
+
 export async function searchFallbackCatalog(query) {
   const q = String(query || "").trim();
   if (!q) return [];
 
-  // 1) Try direct iTunes Search API (works on GitHub Pages & static servers!)
+  // 1) Try direct iTunes Search API (works on Vercel / GitHub Pages, includes releaseYear + 30s previews)
   try {
     const params = new URLSearchParams({
       term: q,
       media: "music",
       entity: "song",
-      limit: "7",
+      limit: "8",
     });
     const direct = await fetch(`https://itunes.apple.com/search?${params.toString()}`);
     if (direct.ok) {
       const json = await direct.json();
-      return mapItunesResults(json.results);
+      const tracks = mapItunesResults(json.results);
+      if (tracks.length > 0) return tracks;
     }
   } catch {
-    // Fall back to local server.py proxy
+    // Fall through to Deezer JSONP / local proxy
   }
 
-  // 2) Fallback to local server.py proxy if running
+  // 2) Fallback: Deezer JSONP (CORS-proof, huge European/Dutch + international catalog, immune to iTunes IP rate-limits)
+  try {
+    const dzTracks = await searchDeezerJsonp(q);
+    if (dzTracks.length > 0) return dzTracks;
+  } catch {
+    // Fall through to local proxy
+  }
+
+  // 3) Fallback: local server.py proxy if running
   try {
     const resp = await fetch(`./api/search?q=${encodeURIComponent(q)}`);
     if (!resp.ok) return [];

@@ -56,7 +56,7 @@ export function buildJoinUrl(pin, serverInfo) {
  * Host side of a Kahoot-style PIN room.
  */
 export class KahootRoomHost {
-  constructor({ onPlayerJoin, onPlayerSubmit, onPlayerVote, onMrWhiteGuess, onStatusChange, buildPlayerView }) {
+  constructor({ onPlayerJoin, onPlayerSubmit, onPlayerVote, onMrWhiteGuess, onPlayerAction, onPlayerSearch, onStatusChange, buildPlayerView }) {
     this.pin = "";
     this.peer = null;
     this.transport = "idle"; // idle | peerjs | local
@@ -66,6 +66,8 @@ export class KahootRoomHost {
     this.onPlayerSubmit = onPlayerSubmit;
     this.onPlayerVote = onPlayerVote;
     this.onMrWhiteGuess = onMrWhiteGuess;
+    this.onPlayerAction = onPlayerAction;
+    this.onPlayerSearch = onPlayerSearch;
     this.onStatusChange = onStatusChange;
     this.buildPlayerView = buildPlayerView;
   }
@@ -216,8 +218,18 @@ export class KahootRoomHost {
         timelineSlot: msg.timelineSlot ?? null,
         artistGuess: String(msg.artistGuess || "").slice(0, 80),
         titleGuess: String(msg.titleGuess || "").slice(0, 80),
+        guessA: String(msg.guessA || "").slice(0, 90),
+        guessB: String(msg.guessB || "").slice(0, 90),
+        entryId: String(msg.entryId || "").slice(0, 64),
         doubleDown: Boolean(msg.doubleDown),
       });
+      this.broadcastState();
+      return;
+    }
+
+    if (msg.type === "action" && msg.playerId) {
+      entry.playerId = msg.playerId;
+      this.onPlayerAction?.(msg.playerId, String(msg.action || ""), msg.payload || {});
       this.broadcastState();
       return;
     }
@@ -226,6 +238,23 @@ export class KahootRoomHost {
       entry.playerId = msg.playerId;
       this.onMrWhiteGuess?.(msg.playerId, String(msg.guess || "").slice(0, 120));
       this.broadcastState();
+      return;
+    }
+
+    if (msg.type === "search" && msg.requestId) {
+      const reqId = String(msg.requestId);
+      const q = String(msg.query || "").trim().slice(0, 140);
+      Promise.resolve(this.onPlayerSearch ? this.onPlayerSearch(q) : null)
+        .then((tracks) => {
+          if (conn.open) {
+            conn.send({ type: "search_results", requestId: reqId, tracks: Array.isArray(tracks) ? tracks : null });
+          }
+        })
+        .catch(() => {
+          if (conn.open) {
+            conn.send({ type: "search_results", requestId: reqId, tracks: null });
+          }
+        });
       return;
     }
 
@@ -342,6 +371,7 @@ export class KahootRoomPlayer {
     this.transport = "idle"; // peerjs | local
     this.playerId = "";
     this.localPollTimer = null;
+    this.pendingSearches = new Map();
     this.onStateUpdate = onStateUpdate;
     this.onDisconnect = onDisconnect;
     this.onError = onError;
@@ -427,6 +457,14 @@ export class KahootRoomPlayer {
             reject(new Error(msg.message || "Could not join room."));
             return;
           }
+          if (msg.type === "search_results" && msg.requestId) {
+            const resolver = this.pendingSearches.get(msg.requestId);
+            if (resolver) {
+              this.pendingSearches.delete(msg.requestId);
+              resolver(Array.isArray(msg.tracks) ? msg.tracks : null);
+            }
+            return;
+          }
           if (msg.type === "state" && msg.room) {
             this.onStateUpdate?.(msg.room);
           }
@@ -497,6 +535,28 @@ export class KahootRoomPlayer {
     }, 1500);
   }
 
+  async searchViaHost(query, timeoutMs = 2600) {
+    if (this.transport !== "peerjs" || !this.conn?.open) return null;
+    const reqId = `srch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.pendingSearches.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      this.pendingSearches.set(reqId, (tracks) => {
+        window.clearTimeout(timer);
+        resolve(tracks);
+      });
+      try {
+        this.conn.send({ type: "search", requestId: reqId, query: String(query || "").trim() });
+      } catch {
+        window.clearTimeout(timer);
+        this.pendingSearches.delete(reqId);
+        resolve(null);
+      }
+    });
+  }
+
   async submitSlips(slips) {
     if (this.transport === "peerjs" && this.conn?.open) {
       this.conn.send({ type: "submit", playerId: this.playerId, slips });
@@ -527,6 +587,9 @@ export class KahootRoomPlayer {
             timelineSlot: payload?.timelineSlot ?? null,
             artistGuess: String(payload?.artistGuess || "").slice(0, 80),
             titleGuess: String(payload?.titleGuess || "").slice(0, 80),
+            guessA: String(payload?.guessA || "").slice(0, 90),
+            guessB: String(payload?.guessB || "").slice(0, 90),
+            entryId: String(payload?.entryId || "").slice(0, 64),
             doubleDown: Boolean(payload?.doubleDown),
           };
 
@@ -539,6 +602,26 @@ export class KahootRoomPlayer {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ voterId: this.playerId, ...data }),
+      });
+      if (resp.ok) {
+        const resJson = await resp.json();
+        if (resJson.room) this.onStateUpdate?.(resJson.room);
+      }
+      return;
+    }
+    throw new Error("Disconnected from host. Tap Reconnect.");
+  }
+
+  async sendAction(action, payload = {}) {
+    if (this.transport === "peerjs" && this.conn?.open) {
+      this.conn.send({ type: "action", playerId: this.playerId, action, payload });
+      return;
+    }
+    if (this.transport === "local") {
+      const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ playerId: this.playerId, action, payload }),
       });
       if (resp.ok) {
         const resJson = await resp.json();
