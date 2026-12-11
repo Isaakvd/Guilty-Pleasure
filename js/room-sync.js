@@ -56,7 +56,7 @@ export function buildJoinUrl(pin, serverInfo) {
  * Host side of a Kahoot-style PIN room.
  */
 export class KahootRoomHost {
-  constructor({ onPlayerJoin, onPlayerSubmit, onPlayerVote, onStatusChange, buildPlayerView }) {
+  constructor({ onPlayerJoin, onPlayerSubmit, onPlayerVote, onMrWhiteGuess, onStatusChange, buildPlayerView }) {
     this.pin = "";
     this.peer = null;
     this.transport = "idle"; // idle | peerjs | local
@@ -65,6 +65,7 @@ export class KahootRoomHost {
     this.onPlayerJoin = onPlayerJoin;
     this.onPlayerSubmit = onPlayerSubmit;
     this.onPlayerVote = onPlayerVote;
+    this.onMrWhiteGuess = onMrWhiteGuess;
     this.onStatusChange = onStatusChange;
     this.buildPlayerView = buildPlayerView;
   }
@@ -221,6 +222,13 @@ export class KahootRoomHost {
       return;
     }
 
+    if (msg.type === "mrwhite_guess" && msg.playerId) {
+      entry.playerId = msg.playerId;
+      this.onMrWhiteGuess?.(msg.playerId, String(msg.guess || "").slice(0, 120));
+      this.broadcastState();
+      return;
+    }
+
     if (msg.type === "ping") {
       conn.send({ type: "pong" });
     }
@@ -282,6 +290,28 @@ export class KahootRoomHost {
     } catch {
       return null;
     }
+  }
+
+  async submitMrWhiteGuess(guessText) {
+    const clean = String(guessText || "").trim().slice(0, 120);
+    if (!clean) return;
+    if (this.transport === "peerjs" && this.conn?.open) {
+      this.conn.send({ type: "mrwhite_guess", playerId: this.playerId, guess: clean });
+      return;
+    }
+    if (this.transport === "local") {
+      const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/mrwhite_guess`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ playerId: this.playerId, guess: clean }),
+      });
+      if (resp.ok) {
+        const resJson = await resp.json();
+        if (resJson.room) this.onStateUpdate?.(resJson.room);
+      }
+      return;
+    }
+    throw new Error("Disconnected from host. Tap Reconnect.");
   }
 
   close() {
@@ -509,6 +539,28 @@ export class KahootRoomPlayer {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ voterId: this.playerId, ...data }),
+      });
+      if (resp.ok) {
+        const resJson = await resp.json();
+        if (resJson.room) this.onStateUpdate?.(resJson.room);
+      }
+      return;
+    }
+    throw new Error("Disconnected from host. Tap Reconnect.");
+  }
+
+  async submitMrWhiteGuess(guessText) {
+    const clean = String(guessText || "").trim().slice(0, 120);
+    if (!clean) return;
+    if (this.transport === "peerjs" && this.conn?.open) {
+      this.conn.send({ type: "mrwhite_guess", playerId: this.playerId, guess: clean });
+      return;
+    }
+    if (this.transport === "local") {
+      const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/mrwhite_guess`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ playerId: this.playerId, guess: clean }),
       });
       if (resp.ok) {
         const resJson = await resp.json();

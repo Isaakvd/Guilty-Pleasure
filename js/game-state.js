@@ -3,7 +3,7 @@
  * Three genuinely distinct game modes (defaulting to Live Lobby via 6-digit Kahoot PIN):
  * 1) guilty_pot: Players drop songs into the pot, 1 host plays them, everyone guesses who brought each song.
  * 2) hitster:    Chronological timeline or release-year game using either Random Hits (instant!) or Player Picks.
- * 3) mr_white:   Music Mr. White with 2 close songs (Undercover pair), Pure Blank Mr. White, or Secret Theme bring-a-song.
+ * 3) mr_white:   Music Mr. White with 3 groups (Civilians, Undercovers, Mr. White), multi-round elimination & role reveal, or Secret Theme bring-a-song.
  */
 
 import {
@@ -145,7 +145,7 @@ export function createInitialState() {
     roundIndex: 0,
     roundSubPhase: "playing",
     // Classic/Hitster: playing | reveal
-    // Mr. White (song_pair / blank_song): mrwhite_cards | mrwhite_discuss | mrwhite_vote | mrwhite_reveal
+    // Mr. White (classic): mrwhite_cards | mrwhite_discuss | mrwhite_vote | mrwhite_tie | mrwhite_eliminated | mrwhite_reveal
     // Mr. White (theme_bring): mrwhite_listen | mrwhite_vote | mrwhite_reveal
     roundStartedAt: null,
     secretVoterIndex: 0,
@@ -164,20 +164,45 @@ export function createInitialState() {
     autoAddToPlaylist: true,
     addedToPlaylistSlipIds: [],
     // Music Mr. White settings & state
-    mrWhiteStyle: "song_pair", // song_pair | blank_song | theme_bring
+    mrWhiteStyle: "classic", // classic (3-group Song Cards) | theme_bring (Secret Theme)
+    mrWhiteAutoRoles: true, // Auto-scale Civilians / Undercovers / Mr. White by player count
+    mrWhiteUndercoverCount: 1, // Used when mrWhiteAutoRoles is false
+    mrWhiteMrWhiteCount: 1, // Used when mrWhiteAutoRoles is false
+    mrWhiteLastChanceEnabled: true, // Eliminated Mr. White gets 1 guess at the Civilians' song
+    mrWhiteProtectFirstSpeaker: true, // Never force Mr. White to speak first on Round 1
+    mrWhiteTieRule: "revote", // revote | skip
     mrWhiteCustomTheme: "",
     mrWhiteCustomSongA: "",
     mrWhiteCustomSongB: "",
     mrWhite: {
-      roundNumber: 0,
+      roundNumber: 0, // Match number
+      clueRound: 1, // Clue & vote round inside the current match
       theme: "",
       pairVibe: "",
       civilianSong: null, // { title, artist, releaseYear, spotifyId? }
-      impostorSong: null, // { title, artist, releaseYear, spotifyId? } (null in blank_song)
-      mrWhiteId: null,
-      speakingOrder: [], // shuffled playerIds for clue round
+      undercoverSong: null, // { title, artist, releaseYear, spotifyId? }
+      impostorSong: null, // Alias for undercoverSong
+      roles: {}, // { [playerId]: "civilian" | "undercover" | "mr_white" }
+      mrWhiteId: null, // First Mr. White id (also used by theme_bring)
+      aliveIds: [], // Players still in the match
+      eliminated: [], // [{ playerId, role, clueRound, votesReceived, guessedCorrectly }]
+      speakingOrder: [], // Ordered alive playerIds for current clueRound
       cardsSeenIds: [],
       listenIndex: 0,
+      tieCandidates: [], // Populated during a tie-breaker revote
+      revoteCount: 0,
+      lastVoteTally: {},
+      lastEliminatedId: null,
+      lastEliminatedRole: null,
+      lastEliminatedSkipped: false,
+      pendingMrWhiteGuessId: null,
+      mrWhiteGuessText: "",
+      mrWhiteGuessAutoMatch: null,
+      matchOver: false,
+      winnerTeam: null, // "civilians" | "undercovers" | "mr_white" | "infiltrators"
+      winnerReason: "",
+      winnerIds: [],
+      scoringFinalized: false,
       accusedId: null,
       caughtMrWhite: false,
       themeGuessResolved: false,
@@ -203,11 +228,16 @@ export function loadSavedGameState() {
     const parsed = JSON.parse(raw);
     if (!parsed || !Array.isArray(parsed.players)) return null;
     const base = createInitialState();
-    return {
+    const merged = {
       ...base,
       ...parsed,
       mrWhite: { ...base.mrWhite, ...(parsed.mrWhite || {}) },
     };
+    // Migrate legacy Mr. White sub-styles seamlessly into unified classic 3-group mode
+    if (merged.mrWhiteStyle === "song_pair" || merged.mrWhiteStyle === "blank_song") {
+      merged.mrWhiteStyle = "classic";
+    }
+    return merged;
   } catch {
     return null;
   }
@@ -278,6 +308,8 @@ export function addSlipToPot(state, playerId, track) {
     spotifyId: String(track.spotifyId || "").slice(0, 64),
     spotifyUri: String(track.spotifyUri || (track.spotifyId ? `spotify:track:${track.spotifyId}` : "")).slice(0, 96),
     spotifyUrl: String(track.spotifyUrl || (track.spotifyId ? `https://open.spotify.com/track/${track.spotifyId}` : "")).slice(0, 200),
+    youtubeId: String(track.youtubeId || "").slice(0, 32),
+    youtubeUrl: String(track.youtubeUrl || (track.youtubeId ? `https://www.youtube.com/watch?v=${track.youtubeId}` : "")).slice(0, 200),
     previewUrl: String(track.previewUrl || "").slice(0, 500),
   };
 
@@ -442,8 +474,168 @@ export function populateRandomHitsterDeck(state) {
 }
 
 /* ==========================================================================
-   Music Mr. White Role / Pair Dealing
+   Music Mr. White Role / Pair Dealing (3 Groups: Civilians, Undercovers, Mr. White)
    ========================================================================== */
+
+export function isClassicMrWhite(state) {
+  return state.gameVariant === "mr_white" && state.mrWhiteStyle !== "theme_bring";
+}
+
+export function getMrWhiteRoleLabel(role) {
+  if (role === "mr_white") return "Mr. White";
+  if (role === "undercover") return "Undercover";
+  return "Civilian";
+}
+
+export function computeMrWhiteRoleCounts(playerCount, state = {}) {
+  const n = Math.max(0, Number(playerCount) || 0);
+  if (n < 3) {
+    return {
+      civilians: n,
+      undercovers: 0,
+      mrWhites: 0,
+      valid: false,
+      maxUndercovers: 0,
+      maxMrWhites: 0,
+    };
+  }
+
+  const auto = state.mrWhiteAutoRoles !== false;
+  let undercovers = 0;
+  let mrWhites = 0;
+
+  if (auto) {
+    if (n === 3) {
+      undercovers = 0;
+      mrWhites = 1;
+    } else if (n <= 6) {
+      undercovers = 1;
+      mrWhites = 1;
+    } else if (n <= 9) {
+      undercovers = 2;
+      mrWhites = 1;
+    } else if (n === 10) {
+      undercovers = 2;
+      mrWhites = 2;
+    } else {
+      mrWhites = 2;
+      undercovers = Math.min(Math.floor((n - 3) / 3), Math.floor((n - mrWhites - 1) / 2));
+    }
+  } else {
+    const rawMw = Math.max(0, Number(state.mrWhiteMrWhiteCount ?? 1) || 0);
+    const rawUc = Math.max(0, Number(state.mrWhiteUndercoverCount ?? 1) || 0);
+    // Guarantee civilians >= 2, civilians > undercovers, and undercovers + mrWhites >= 1
+    mrWhites = Math.min(rawMw, Math.max(0, n - 2));
+    const maxUcForMw = Math.max(0, Math.min(n - mrWhites - 2, Math.floor((n - mrWhites - 1) / 2)));
+    undercovers = Math.min(rawUc, maxUcForMw);
+    if (undercovers + mrWhites === 0) {
+      mrWhites = 1;
+    }
+  }
+
+  const civilians = n - undercovers - mrWhites;
+  const maxUndercovers = Math.max(0, Math.min(n - mrWhites - 2, Math.floor((n - mrWhites - 1) / 2)));
+  const maxMrWhites = Math.max(0, Math.min(n - undercovers - 2, n - 2 * undercovers - 1));
+
+  return {
+    civilians,
+    undercovers,
+    mrWhites,
+    valid: civilians >= 2 && civilians > undercovers && undercovers + mrWhites >= 1,
+    maxUndercovers,
+    maxMrWhites,
+  };
+}
+
+export function setMrWhiteManualCounts(state, nextUndercovers, nextMrWhites) {
+  const n = Math.max(state.players.length, 4); // Allow configuring before players join Live Lobby
+  let mw = Math.max(0, Math.min(Number(nextMrWhites) || 0, Math.max(0, n - 2)));
+  let uc = Math.max(0, Number(nextUndercovers) || 0);
+
+  if (state.players.length >= 3) {
+    const actualN = state.players.length;
+    mw = Math.min(mw, Math.max(0, actualN - 2));
+    const maxUc = Math.max(0, Math.min(actualN - mw - 2, Math.floor((actualN - mw - 1) / 2)));
+    uc = Math.min(uc, maxUc);
+    if (uc + mw === 0) {
+      if (nextUndercovers === 0 && nextMrWhites === 0) {
+        mw = 1;
+      } else {
+        mw = Math.max(1, mw);
+      }
+    }
+  } else {
+    // Live Lobby pre-join bounds (sensible defaults up to 6 each, at least 1 total)
+    uc = Math.min(uc, 6);
+    mw = Math.min(mw, 4);
+    if (uc + mw === 0) mw = 1;
+  }
+
+  state.mrWhiteAutoRoles = false;
+  state.mrWhiteUndercoverCount = uc;
+  state.mrWhiteMrWhiteCount = mw;
+}
+
+export function buildMrWhiteSpeakingOrder(aliveIds, roles = {}, { protectMrWhiteFirst = true } = {}) {
+  const order = shuffleArray([...aliveIds]);
+  if (protectMrWhiteFirst && order.length >= 2 && roles[order[0]] === "mr_white") {
+    const safeIndices = [];
+    for (let i = 1; i < order.length; i++) {
+      if (roles[order[i]] !== "mr_white") safeIndices.push(i);
+    }
+    if (safeIndices.length > 0) {
+      const swapIdx = safeIndices[Math.floor(Math.random() * safeIndices.length)];
+      [order[0], order[swapIdx]] = [order[swapIdx], order[0]];
+    }
+  }
+  return order;
+}
+
+export function getMrWhiteAliveStats(state) {
+  const mrw = state.mrWhite || {};
+  const roles = mrw.roles || {};
+  const aliveIds = Array.isArray(mrw.aliveIds) ? mrw.aliveIds : [];
+  let aliveCivilians = 0;
+  let aliveUndercovers = 0;
+  let aliveMrWhites = 0;
+  for (const pid of aliveIds) {
+    const r = roles[pid] || "civilian";
+    if (r === "undercover") aliveUndercovers++;
+    else if (r === "mr_white") aliveMrWhites++;
+    else aliveCivilians++;
+  }
+  let startingCivilians = 0;
+  let startingUndercovers = 0;
+  let startingMrWhites = 0;
+  for (const r of Object.values(roles)) {
+    if (r === "undercover") startingUndercovers++;
+    else if (r === "mr_white") startingMrWhites++;
+    else startingCivilians++;
+  }
+  return {
+    aliveIds,
+    aliveCivilians,
+    aliveUndercovers,
+    aliveMrWhites,
+    aliveInfiltrators: aliveUndercovers + aliveMrWhites,
+    totalAlive: aliveIds.length,
+    startingCivilians,
+    startingUndercovers,
+    startingMrWhites,
+  };
+}
+
+export function getMrWhiteEligibleTargets(state, voterId = null) {
+  const mrw = state.mrWhite || {};
+  const aliveSet = new Set(mrw.aliveIds || []);
+  const base =
+    Array.isArray(mrw.tieCandidates) && mrw.tieCandidates.length > 0
+      ? mrw.tieCandidates.filter((id) => aliveSet.has(id))
+      : [...aliveSet];
+  if (!voterId) return base;
+  const filtered = base.filter((id) => id !== voterId);
+  return filtered.length > 0 ? filtered : base;
+}
 
 function pickMrWhiteTheme(state) {
   const custom = String(state.mrWhiteCustomTheme || "").trim();
@@ -459,24 +651,24 @@ function pickMrWhiteTheme(state) {
   return chosen;
 }
 
-function parseCustomSongLine(raw, fallbackTitle) {
+function parseCustomSongLine(raw, fallbackArtist) {
   const clean = String(raw || "").trim();
   if (!clean) return null;
   if (clean.includes(" - ")) {
     const [t, ...rest] = clean.split(" - ");
-    return { title: t.trim(), artist: rest.join(" - ").trim() || "Custom track", releaseYear: null };
+    return { title: t.trim(), artist: rest.join(" - ").trim() || fallbackArtist, releaseYear: null };
   }
-  return { title: clean, artist: fallbackTitle, releaseYear: null };
+  return { title: clean, artist: fallbackArtist, releaseYear: null };
 }
 
-function pickMrWhiteSongPair(state) {
-  const customA = parseCustomSongLine(state.mrWhiteCustomSongA, "Secret Song A");
-  const customB = parseCustomSongLine(state.mrWhiteCustomSongB, "Secret Song B");
-  if (customA && (state.mrWhiteStyle === "blank_song" || customB)) {
+function pickMrWhiteSongPair(state, { needUndercoverSong = true } = {}) {
+  const customA = parseCustomSongLine(state.mrWhiteCustomSongA, "Civilian Track");
+  const customB = parseCustomSongLine(state.mrWhiteCustomSongB, "Undercover Track");
+  if (customA && (!needUndercoverSong || customB)) {
     return {
-      vibe: "Custom club pair",
+      vibe: "Custom song pair",
       civilianSong: customA,
-      impostorSong: state.mrWhiteStyle === "blank_song" ? null : customB,
+      undercoverSong: needUndercoverSong ? customB : null,
     };
   }
 
@@ -489,63 +681,134 @@ function pickMrWhiteSongPair(state) {
   const pair = pool[Math.floor(Math.random() * pool.length)];
   state.mrWhite.usedPairIds = [...(state.mrWhite.usedPairIds || []), pair.id];
 
-  // Randomly swap songA / songB so repeat players can't memorize which is the civilian song
+  // Randomly swap songA / songB so repeat players can't memorize which is the Civilian song
   const flip = Math.random() < 0.5;
   const civilianSong = { ...(flip ? pair.songB : pair.songA) };
-  const impostorSong = state.mrWhiteStyle === "blank_song" ? null : { ...(flip ? pair.songA : pair.songB) };
-  return { vibe: pair.vibe, civilianSong, impostorSong };
+  const undercoverSong = needUndercoverSong ? { ...(flip ? pair.songA : pair.songB) } : null;
+  return { vibe: pair.vibe, civilianSong, undercoverSong };
 }
 
 export function assignMrWhiteRoles(state) {
   if (state.players.length < 3) {
     return { ok: false, error: "Music Mr. White needs at least 3 players." };
   }
-  const mrWhitePlayer = state.players[Math.floor(Math.random() * state.players.length)];
-  // Make sure Mr. White isn't forced to speak first if 3+ players
-  let order = shuffleArray(state.players.map((p) => p.id));
-  if (order[0] === mrWhitePlayer.id && order.length >= 3) {
-    const swapIdx = 1 + Math.floor(Math.random() * (order.length - 1));
-    [order[0], order[swapIdx]] = [order[swapIdx], order[0]];
-  }
 
   if (state.mrWhiteStyle === "theme_bring") {
+    const mrWhitePlayer = state.players[Math.floor(Math.random() * state.players.length)];
+    const roles = {};
+    for (const p of state.players) {
+      roles[p.id] = p.id === mrWhitePlayer.id ? "mr_white" : "civilian";
+    }
+    const order = buildMrWhiteSpeakingOrder(
+      state.players.map((p) => p.id),
+      roles,
+      { protectMrWhiteFirst: Boolean(state.mrWhiteProtectFirstSpeaker) }
+    );
     const theme = pickMrWhiteTheme(state);
     state.mrWhite = {
       ...state.mrWhite,
       roundNumber: (state.mrWhite?.roundNumber || 0) + 1,
+      clueRound: 1,
       theme,
       pairVibe: "",
       civilianSong: null,
+      undercoverSong: null,
       impostorSong: null,
+      roles,
       mrWhiteId: mrWhitePlayer.id,
+      aliveIds: state.players.map((p) => p.id),
+      eliminated: [],
       speakingOrder: order,
       cardsSeenIds: [],
       listenIndex: 0,
+      tieCandidates: [],
+      revoteCount: 0,
+      lastVoteTally: {},
+      lastEliminatedId: null,
+      lastEliminatedRole: null,
+      lastEliminatedSkipped: false,
+      pendingMrWhiteGuessId: null,
+      mrWhiteGuessText: "",
+      mrWhiteGuessAutoMatch: null,
+      matchOver: false,
+      winnerTeam: null,
+      winnerReason: "",
+      winnerIds: [],
+      scoringFinalized: false,
       accusedId: null,
       caughtMrWhite: false,
       themeGuessResolved: false,
       mrWhiteGuessedTheme: false,
     };
-  } else {
-    const { vibe, civilianSong, impostorSong } = pickMrWhiteSongPair(state);
-    state.mrWhite = {
-      ...state.mrWhite,
-      roundNumber: (state.mrWhite?.roundNumber || 0) + 1,
-      theme: `${civilianSong.title} - ${civilianSong.artist}`,
-      pairVibe: vibe,
-      civilianSong,
-      impostorSong,
-      mrWhiteId: mrWhitePlayer.id,
-      speakingOrder: order,
-      cardsSeenIds: [],
-      listenIndex: 0,
-      accusedId: null,
-      caughtMrWhite: false,
-      themeGuessResolved: false,
-      mrWhiteGuessedTheme: false,
-    };
+    return { ok: true, mrWhiteId: mrWhitePlayer.id };
   }
-  return { ok: true, mrWhiteId: mrWhitePlayer.id };
+
+  const counts = computeMrWhiteRoleCounts(state.players.length, state);
+  if (!counts.valid) {
+    return { ok: false, error: "Music Mr. White needs at least 3 players (and fewer Undercovers than Civilians)." };
+  }
+
+  const shuffledIds = shuffleArray(state.players.map((p) => p.id));
+  const roles = {};
+  let cursor = 0;
+  let firstMrWhiteId = null;
+  for (let i = 0; i < counts.mrWhites; i++) {
+    const pid = shuffledIds[cursor++];
+    roles[pid] = "mr_white";
+    if (!firstMrWhiteId) firstMrWhiteId = pid;
+  }
+  for (let i = 0; i < counts.undercovers; i++) {
+    roles[shuffledIds[cursor++]] = "undercover";
+  }
+  while (cursor < shuffledIds.length) {
+    roles[shuffledIds[cursor++]] = "civilian";
+  }
+
+  const aliveIds = state.players.map((p) => p.id);
+  const order = buildMrWhiteSpeakingOrder(aliveIds, roles, {
+    protectMrWhiteFirst: Boolean(state.mrWhiteProtectFirstSpeaker),
+  });
+  const { vibe, civilianSong, undercoverSong } = pickMrWhiteSongPair(state, {
+    needUndercoverSong: counts.undercovers > 0,
+  });
+
+  state.mrWhite = {
+    ...state.mrWhite,
+    roundNumber: (state.mrWhite?.roundNumber || 0) + 1,
+    clueRound: 1,
+    theme: `${civilianSong.title} - ${civilianSong.artist}`,
+    pairVibe: vibe,
+    civilianSong,
+    undercoverSong,
+    impostorSong: undercoverSong,
+    roles,
+    mrWhiteId: firstMrWhiteId,
+    aliveIds,
+    eliminated: [],
+    speakingOrder: order,
+    cardsSeenIds: [],
+    listenIndex: 0,
+    tieCandidates: [],
+    revoteCount: 0,
+    lastVoteTally: {},
+    lastEliminatedId: null,
+    lastEliminatedRole: null,
+    lastEliminatedSkipped: false,
+    pendingMrWhiteGuessId: null,
+    mrWhiteGuessText: "",
+    mrWhiteGuessAutoMatch: null,
+    matchOver: false,
+    winnerTeam: null,
+    winnerReason: "",
+    winnerIds: [],
+    scoringFinalized: false,
+    accusedId: null,
+    caughtMrWhite: false,
+    themeGuessResolved: false,
+    mrWhiteGuessedTheme: false,
+  };
+
+  return { ok: true, counts, mrWhiteId: firstMrWhiteId };
 }
 
 /* ==========================================================================
@@ -625,7 +888,11 @@ export function finalizeMrWhiteCardGame(state, { preserveScores = false } = {}) 
       ensurePlayerExtras(state, p.id);
     }
   }
-  if (!state.mrWhite.mrWhiteId || !state.players.some((p) => p.id === state.mrWhite.mrWhiteId)) {
+  const hasValidRoles =
+    state.mrWhite?.roles &&
+    Object.keys(state.mrWhite.roles).length === state.players.length &&
+    state.players.every((p) => Boolean(state.mrWhite.roles[p.id]));
+  if (!hasValidRoles) {
     assignMrWhiteRoles(state);
   }
   state.phase = "round";
@@ -829,13 +1096,25 @@ export function isFastBonusWindowOpen(state, now = Date.now()) {
 }
 
 export function castVote(state, voterId, payload) {
+  // In classic Mr. White elimination voting, only alive players may vote for eligible targets
+  if (isClassicMrWhite(state) && state.roundSubPhase === "mrwhite_vote") {
+    const aliveIds = state.mrWhite?.aliveIds || [];
+    if (!aliveIds.includes(voterId)) return;
+  }
+
   const prev = state.currentVoteMeta[voterId] || {};
   const data =
     typeof payload === "string"
       ? { ...prev, guessedPlayerId: payload }
       : { ...prev, ...payload };
 
-  const guessedId = data.guessedPlayerId || "";
+  let guessedId = data.guessedPlayerId || "";
+  if (isClassicMrWhite(state) && state.roundSubPhase === "mrwhite_vote" && guessedId) {
+    const eligible = getMrWhiteEligibleTargets(state, voterId);
+    if (!eligible.includes(guessedId)) {
+      guessedId = "";
+    }
+  }
   const yearGuess =
     data.yearGuess !== undefined && data.yearGuess !== null && data.yearGuess !== ""
       ? Number(data.yearGuess)
@@ -1051,6 +1330,8 @@ export function revealCurrentRound(state) {
     releaseYear: actualYear,
     spotifyId: slip.spotifyId,
     spotifyUrl: slip.spotifyUrl,
+    youtubeId: slip.youtubeId || "",
+    youtubeUrl: slip.youtubeUrl || "",
     votes: { ...state.currentVotes },
     voteBreakdown,
     pointDeltas,
@@ -1102,6 +1383,313 @@ export function startMrWhiteVoting(state) {
   state.currentVoteMeta = {};
   state.secretVoterIndex = 0;
   state.secretVoterOpen = false;
+  if (state.mrWhite) {
+    state.mrWhite.tieCandidates = [];
+    state.mrWhite.revoteCount = 0;
+  }
+}
+
+export function isMrWhiteSongGuessCorrect(guessRaw, civilianSong) {
+  if (!civilianSong) return false;
+  const guessClean = normalizeGuessString(guessRaw);
+  const titleClean = normalizeGuessString(civilianSong.title);
+  if (!guessClean || !titleClean) return false;
+
+  if (isFuzzyMusicMatch(guessRaw, civilianSong.title)) return true;
+  const combined = `${civilianSong.title} ${civilianSong.artist || ""}`.trim();
+  if (isFuzzyMusicMatch(guessRaw, combined)) return true;
+
+  // Handle "Title - Artist" or "Title by Artist"
+  const splitParts = String(guessRaw || "").split(/\s*[-–—]\s*|\s+by\s+/i).map((s) => s.trim()).filter(Boolean);
+  for (const part of splitParts) {
+    if (isFuzzyMusicMatch(part, civilianSong.title)) return true;
+  }
+
+  // Handle full title embedded inside a longer phrase like "I think it's Dancing Queen by ABBA"
+  if (titleClean.length >= 4 && guessClean.includes(titleClean)) return true;
+  return false;
+}
+
+export function tallyMrWhiteEliminationVote(state) {
+  const mrw = state.mrWhite;
+  if (!mrw) return { ok: false, error: "No active Mr. White match." };
+  const aliveSet = new Set(mrw.aliveIds || []);
+  const eligibleBase = new Set(getMrWhiteEligibleTargets(state));
+
+  const tally = {};
+  for (const [voterId, targetId] of Object.entries(state.currentVotes || {})) {
+    if (!aliveSet.has(voterId)) continue;
+    if (!targetId || targetId === "hitster_locked" || targetId === voterId) continue;
+    if (!eligibleBase.has(targetId)) continue;
+    tally[targetId] = (tally[targetId] || 0) + 1;
+  }
+
+  mrw.lastVoteTally = tally;
+  const entries = Object.entries(tally);
+  if (entries.length === 0) {
+    return { ok: false, error: "Cast at least one vote before tallying." };
+  }
+
+  let maxVotes = 0;
+  for (const [, count] of entries) {
+    if (count > maxVotes) maxVotes = count;
+  }
+  const topIds = entries.filter(([, count]) => count === maxVotes).map(([pid]) => pid);
+
+  // Handle voting ties
+  if (topIds.length > 1) {
+    if (state.mrWhiteTieRule === "skip") {
+      mrw.tieCandidates = [];
+      mrw.revoteCount = 0;
+      mrw.lastEliminatedId = null;
+      mrw.lastEliminatedRole = null;
+      mrw.lastEliminatedSkipped = true;
+      mrw.pendingMrWhiteGuessId = null;
+      state.roundSubPhase = "mrwhite_eliminated";
+      return { ok: true, outcome: "tie_skip", tiedIds: topIds, maxVotes, tally };
+    }
+    mrw.tieCandidates = topIds;
+    mrw.revoteCount = (mrw.revoteCount || 0) + 1;
+    state.roundSubPhase = "mrwhite_tie";
+    return { ok: true, outcome: "tie_revote", tiedIds: topIds, maxVotes, tally };
+  }
+
+  // Single player eliminated
+  const victimId = topIds[0];
+  const victimRole = mrw.roles?.[victimId] || "civilian";
+  mrw.aliveIds = (mrw.aliveIds || []).filter((id) => id !== victimId);
+  mrw.eliminated = [
+    ...(mrw.eliminated || []),
+    {
+      playerId: victimId,
+      role: victimRole,
+      clueRound: mrw.clueRound || 1,
+      votesReceived: maxVotes,
+      guessedCorrectly: null,
+    },
+  ];
+  mrw.lastEliminatedId = victimId;
+  mrw.lastEliminatedRole = victimRole;
+  mrw.lastEliminatedSkipped = false;
+  mrw.tieCandidates = [];
+  mrw.revoteCount = 0;
+  mrw.accusedId = victimId;
+  mrw.mrWhiteGuessText = "";
+  mrw.mrWhiteGuessAutoMatch = null;
+
+  // Classic Mr. White rule: eliminated Mr. White gets one last chance to guess the Civilians' song!
+  if (victimRole === "mr_white" && state.mrWhiteLastChanceEnabled) {
+    mrw.pendingMrWhiteGuessId = victimId;
+    mrw.caughtMrWhite = true;
+    mrw.themeGuessResolved = false;
+    state.roundSubPhase = "mrwhite_eliminated";
+    return { ok: true, outcome: "mr_white_guess", victimId, victimRole, maxVotes, tally };
+  }
+
+  mrw.pendingMrWhiteGuessId = null;
+  const ended = evaluateAndMaybeFinishMrWhiteMatch(state);
+  state.roundSubPhase = ended ? "mrwhite_reveal" : "mrwhite_eliminated";
+  return {
+    ok: true,
+    outcome: ended ? "match_over" : "eliminated",
+    victimId,
+    victimRole,
+    maxVotes,
+    tally,
+  };
+}
+
+export function startMrWhiteTieRevote(state) {
+  state.roundSubPhase = "mrwhite_vote";
+  state.roundStartedAt = Date.now();
+  state.currentVotes = {};
+  state.currentVoteMeta = {};
+  state.secretVoterIndex = 0;
+  state.secretVoterOpen = false;
+}
+
+export function skipMrWhiteTieElimination(state) {
+  if (!state.mrWhite) return;
+  state.mrWhite.tieCandidates = [];
+  state.mrWhite.revoteCount = 0;
+  state.mrWhite.lastEliminatedId = null;
+  state.mrWhite.lastEliminatedRole = null;
+  state.mrWhite.lastEliminatedSkipped = true;
+  advanceMrWhiteClueRound(state);
+}
+
+export function submitMrWhiteLastChanceGuess(state, guessText) {
+  const mrw = state.mrWhite;
+  if (!mrw || !mrw.pendingMrWhiteGuessId) return { ok: false, matched: false };
+  const clean = String(guessText || "").trim().slice(0, 120);
+  mrw.mrWhiteGuessText = clean;
+  const matched = isMrWhiteSongGuessCorrect(clean, mrw.civilianSong);
+  mrw.mrWhiteGuessAutoMatch = matched;
+  if (matched) {
+    resolveMrWhiteLastChanceGuess(state, true);
+  }
+  return { ok: true, matched, guessText: clean };
+}
+
+export function resolveMrWhiteLastChanceGuess(state, guessedCorrectly) {
+  const mrw = state.mrWhite;
+  if (!mrw || !mrw.pendingMrWhiteGuessId) return { matchOver: Boolean(mrw?.matchOver) };
+  const pid = mrw.pendingMrWhiteGuessId;
+  const player = getPlayerById(state, pid);
+  const entry = (mrw.eliminated || []).find((e) => e.playerId === pid);
+  if (entry) entry.guessedCorrectly = Boolean(guessedCorrectly);
+
+  mrw.pendingMrWhiteGuessId = null;
+  mrw.mrWhiteGuessedTheme = Boolean(guessedCorrectly);
+
+  if (guessedCorrectly) {
+    finishClassicMrWhiteMatch(state, {
+      winnerTeam: "mr_white",
+      winnerIds: [pid],
+      winnerReason: `${player?.name || "Mr. White"} guessed the Civilians' song and stole the win!`,
+    });
+    state.roundSubPhase = "mrwhite_reveal";
+    return { matchOver: true, winnerTeam: "mr_white" };
+  }
+
+  const ended = evaluateAndMaybeFinishMrWhiteMatch(state);
+  state.roundSubPhase = ended ? "mrwhite_reveal" : "mrwhite_eliminated";
+  return { matchOver: ended, winnerTeam: mrw.winnerTeam };
+}
+
+export function evaluateAndMaybeFinishMrWhiteMatch(state) {
+  const mrw = state.mrWhite;
+  if (!mrw) return false;
+  if (mrw.matchOver) return true;
+
+  const stats = getMrWhiteAliveStats(state);
+  const roles = mrw.roles || {};
+
+  // 1) All Undercovers & Mr. Whites eliminated -> Civilians win!
+  if (stats.aliveUndercovers === 0 && stats.aliveMrWhites === 0) {
+    const winnerIds = state.players.filter((p) => (roles[p.id] || "civilian") === "civilian").map((p) => p.id);
+    finishClassicMrWhiteMatch(state, {
+      winnerTeam: "civilians",
+      winnerIds,
+      winnerReason: "Every Undercover and Mr. White has been eliminated!",
+    });
+    return true;
+  }
+
+  // 2) Only 1 Civilian (or fewer) remains while infiltrators are alive -> Infiltrators win!
+  if (stats.aliveCivilians <= 1 && stats.aliveInfiltrators > 0) {
+    if (stats.aliveUndercovers > 0 && stats.aliveMrWhites === 0) {
+      const winnerIds = state.players.filter((p) => roles[p.id] === "undercover").map((p) => p.id);
+      finishClassicMrWhiteMatch(state, {
+        winnerTeam: "undercovers",
+        winnerIds,
+        winnerReason: "Only 1 Civilian remained — the Undercovers take the win!",
+      });
+    } else if (stats.aliveMrWhites > 0 && stats.aliveUndercovers === 0) {
+      const winnerIds = state.players.filter((p) => roles[p.id] === "mr_white").map((p) => p.id);
+      finishClassicMrWhiteMatch(state, {
+        winnerTeam: "mr_white",
+        winnerIds,
+        winnerReason: "Mr. White survived until the end!",
+      });
+    } else {
+      const winnerIds = state.players.filter((p) => (roles[p.id] || "civilian") !== "civilian").map((p) => p.id);
+      finishClassicMrWhiteMatch(state, {
+        winnerTeam: "infiltrators",
+        winnerIds,
+        winnerReason: "Only 1 Civilian remained — Undercovers & Mr. White win!",
+      });
+    }
+    return true;
+  }
+
+  return false;
+}
+
+export function finishClassicMrWhiteMatch(state, { winnerTeam, winnerIds, winnerReason }) {
+  const mrw = state.mrWhite;
+  if (!mrw) return null;
+  if (mrw.scoringFinalized) return state.roundHistory[state.roundHistory.length - 1] || null;
+
+  mrw.matchOver = true;
+  mrw.winnerTeam = winnerTeam;
+  mrw.winnerIds = [...winnerIds];
+  mrw.winnerReason = winnerReason;
+  mrw.scoringFinalized = true;
+  mrw.themeGuessResolved = true;
+
+  const winnerSet = new Set(winnerIds);
+  const aliveSet = new Set(mrw.aliveIds || []);
+  const pointDeltas = {};
+  const voteBreakdown = [];
+
+  for (const p of state.players) {
+    ensurePlayerExtras(state, p.id);
+    const role = mrw.roles?.[p.id] || "civilian";
+    let delta = 0;
+    if (winnerSet.has(p.id)) {
+      if (role === "mr_white") delta = 4;
+      else if (role === "undercover") delta = 3;
+      else delta = 2;
+    }
+    pointDeltas[p.id] = delta;
+    state.scores[p.id] = Math.max(0, (state.scores[p.id] || 0) + delta);
+    voteBreakdown.push({
+      voterId: p.id,
+      role,
+      survived: aliveSet.has(p.id),
+      isOwner: false,
+      isCorrect: winnerSet.has(p.id),
+      totalDelta: delta,
+    });
+  }
+
+  const roundSlips = [mrw.civilianSong, mrw.undercoverSong].filter(Boolean);
+  const record = {
+    type: "mr_white",
+    mrWhiteStyle: state.mrWhiteStyle,
+    roundNumber: mrw.roundNumber,
+    clueRoundsPlayed: mrw.clueRound || 1,
+    theme: mrw.theme,
+    civilianSong: mrw.civilianSong,
+    undercoverSong: mrw.undercoverSong,
+    impostorSong: mrw.undercoverSong,
+    roles: { ...(mrw.roles || {}) },
+    eliminated: [...(mrw.eliminated || [])],
+    winnerTeam,
+    winnerIds: [...winnerIds],
+    winnerReason,
+    slips: roundSlips,
+    voteBreakdown,
+    pointDeltas,
+  };
+
+  state.roundHistory.push(record);
+  return record;
+}
+
+export function advanceMrWhiteClueRound(state) {
+  const mrw = state.mrWhite;
+  if (!mrw) return;
+  mrw.clueRound = (mrw.clueRound || 1) + 1;
+  mrw.speakingOrder = buildMrWhiteSpeakingOrder(mrw.aliveIds || [], mrw.roles || {}, {
+    protectMrWhiteFirst: false,
+  });
+  mrw.tieCandidates = [];
+  mrw.revoteCount = 0;
+  mrw.lastVoteTally = {};
+  mrw.lastEliminatedId = null;
+  mrw.lastEliminatedRole = null;
+  mrw.lastEliminatedSkipped = false;
+  mrw.pendingMrWhiteGuessId = null;
+  mrw.mrWhiteGuessText = "";
+  mrw.mrWhiteGuessAutoMatch = null;
+  state.currentVotes = {};
+  state.currentVoteMeta = {};
+  state.secretVoterIndex = 0;
+  state.secretVoterOpen = false;
+  state.roundStartedAt = null;
+  state.roundSubPhase = "mrwhite_discuss";
 }
 
 export function revealMrWhiteVote(state) {
@@ -1387,7 +1975,7 @@ export function buildDemoForVariant(variant = "guilty_pot") {
   s.doubleDownEnabled = true;
   s.timerSeconds = 25;
 
-  const names = ["Sanne", "Bram", "Noor", "Daan"];
+  const names = variant === "mr_white" ? ["Sanne", "Bram", "Noor", "Daan", "Lotte"] : ["Sanne", "Bram", "Noor", "Daan"];
   const added = names.map((n) => addPlayer(s, n).player);
 
   if (variant === "hitster") {
@@ -1403,7 +1991,11 @@ export function buildDemoForVariant(variant = "guilty_pot") {
   }
 
   if (variant === "mr_white") {
-    s.mrWhiteStyle = "song_pair";
+    s.mrWhiteStyle = "classic";
+    s.mrWhiteAutoRoles = true;
+    s.mrWhiteLastChanceEnabled = true;
+    s.mrWhiteProtectFirstSpeaker = true;
+    s.mrWhiteTieRule = "revote";
     assignMrWhiteRoles(s);
     finalizeMrWhiteCardGame(s);
     return s;

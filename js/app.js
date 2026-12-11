@@ -3,6 +3,7 @@ import {
   PLAYER_COLORS,
   addPlayer,
   addSlipToPot,
+  advanceMrWhiteClueRound,
   advanceMrWhiteListen,
   advanceToNextRound,
   assignMrWhiteRoles,
@@ -13,6 +14,7 @@ import {
   clearVote,
   computeClubAwards,
   computeHitsterRangeAndAnchor,
+  computeMrWhiteRoleCounts,
   createInitialState,
   createStarterTimeline,
   ensurePlayerExtras,
@@ -23,11 +25,15 @@ import {
   getFilteredHitsterPool,
   getHitsterDeckLabel,
   getInitials,
+  getMrWhiteAliveStats,
+  getMrWhiteEligibleTargets,
+  getMrWhiteRoleLabel,
   getPlayerById,
   getRequiredSlipsPerPlayer,
   getSlipsByPlayer,
   getSortedLeaderboard,
   getTimelineSlots,
+  isClassicMrWhite,
   isHitsterOnlyRound,
   loadSavedGameState,
   markSlipAddedToPlaylist,
@@ -37,13 +43,19 @@ import {
   removePlayer,
   removeSlipFromPot,
   resetForRematch,
+  resolveMrWhiteLastChanceGuess,
   revealCurrentRound,
   revealMrWhiteVote,
   saveGameState,
+  setMrWhiteManualCounts,
+  skipMrWhiteTieElimination,
   startCollectionPhase,
   startMrWhiteDiscussion,
+  startMrWhiteTieRevote,
   startMrWhiteVoting,
   startNextMrWhiteRound,
+  submitMrWhiteLastChanceGuess,
+  tallyMrWhiteEliminationVote,
   uid,
 } from "./game-state.js";
 import {
@@ -76,6 +88,12 @@ import {
   searchFallbackCatalog,
   searchTracksUnified,
 } from "./spotify.js";
+import {
+  buildYouTubeEmbedUrl,
+  buildYouTubeSearchUrl,
+  buildYouTubeWatchUrl,
+  parseYouTubeVideoId,
+} from "./youtube.js";
 import {
   KahootRoomHost,
   KahootRoomPlayer,
@@ -162,6 +180,10 @@ const runtime = {
   secretVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, doubleDown: false },
   phoneVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, artistGuess: "", titleGuess: "", doubleDown: false, roundKey: "" },
   phoneCardHidden: false,
+  phoneGuessDraft: "",
+  passPeekPlayerId: "",
+  passPeekOpen: false,
+  lastHandledGuessStamp: 0,
   // Refresh / leave protection
   allowUnload: false,
   // Top-level screen when in lobby: "join" (Kahoot default!) | "host_modes" | "host_setup"
@@ -503,6 +525,14 @@ async function autoPlayAndTrackSlip(slip) {
   if (!slip) return;
   stopPreviewAudio();
   runtime.spotifyPlaying = false;
+
+  // YouTube tracks auto-play via their embedded YouTube player; pause Spotify so audio never overlaps
+  if (slip.youtubeId) {
+    if (runtime.spotifyConnected) {
+      pauseOnSpotifyDevice(runtime.selectedDeviceId).catch(() => {});
+    }
+    return;
+  }
 
   if (
     runtime.spotifyConnected &&
@@ -1191,38 +1221,58 @@ function buildSanitizedPlayerView(playerId) {
   }
 
   const isMrWhiteVariant = state.gameVariant === "mr_white";
-  const isRealMrWhite = isMrWhiteVariant && state.mrWhite?.mrWhiteId === playerId;
+  const isClassicMrw = isClassicMrWhite(state);
+  const mrw = state.mrWhite || {};
+  const rolesMap = mrw.roles || {};
+  const myRole = isMrWhiteVariant
+    ? rolesMap[playerId] || (mrw.mrWhiteId === playerId ? "mr_white" : "civilian")
+    : null;
+  const isRealMrWhite = isMrWhiteVariant && myRole === "mr_white";
+  const eliminatedList = Array.isArray(mrw.eliminated) ? mrw.eliminated : [];
+  const myMrWhiteEliminated = eliminatedList.some((e) => e.playerId === playerId);
+  const matchOver = Boolean(mrw.matchOver);
 
-  // Secret song card for Mr. White song_pair / blank_song
+  // Secret song card for Classic 3-Group Mr. White (Civilians & Undercovers never see a role badge!)
   let secretSong = null;
   let showImpostorBadge = false;
   if (isMrWhiteVariant) {
-    if (state.mrWhiteStyle === "song_pair") {
-      secretSong = isRealMrWhite ? state.mrWhite.impostorSong : state.mrWhite.civilianSong;
-      showImpostorBadge = false; // Keep who has the twin song a secret!
-    } else if (state.mrWhiteStyle === "blank_song") {
-      secretSong = isRealMrWhite ? null : state.mrWhite.civilianSong;
-      showImpostorBadge = isRealMrWhite;
+    if (isClassicMrw) {
+      if (myRole === "mr_white") {
+        secretSong = null;
+        showImpostorBadge = true;
+      } else if (myRole === "undercover") {
+        secretSong = mrw.undercoverSong || mrw.impostorSong || null;
+        showImpostorBadge = false;
+      } else {
+        secretSong = mrw.civilianSong || null;
+        showImpostorBadge = false;
+      }
     } else {
       showImpostorBadge = isRealMrWhite;
     }
   }
+
+  const aliveStats = isClassicMrw ? getMrWhiteAliveStats(state) : null;
+  const aliveSet = new Set(aliveStats ? aliveStats.aliveIds : state.players.map((p) => p.id));
 
   let safeRound = null;
   if (state.phase === "round") {
     const slip = getCurrentSlip(state);
     const owner = slip?.playerId ? getPlayerById(state, slip.playerId) : null;
     const revealed = state.roundSubPhase === "reveal" || state.roundSubPhase === "mrwhite_reveal";
+    const showSongs = revealed && (matchOver || !isClassicMrw);
     const latest = revealed ? state.roundHistory[state.roundHistory.length - 1] : null;
     const myEntry = latest?.voteBreakdown?.find((v) => v.voterId === playerId) || null;
-    const accused = state.mrWhite?.accusedId ? getPlayerById(state, state.mrWhite.accusedId) : null;
-    const mrWhitePlayer = state.mrWhite?.mrWhiteId ? getPlayerById(state, state.mrWhite.mrWhiteId) : null;
+    const accused = mrw.accusedId ? getPlayerById(state, mrw.accusedId) : null;
+    const mrWhitePlayer = mrw.mrWhiteId ? getPlayerById(state, mrw.mrWhiteId) : null;
+    const lastElimPlayer = mrw.lastEliminatedId ? getPlayerById(state, mrw.lastEliminatedId) : null;
+    const pendingGuessPlayer = mrw.pendingMrWhiteGuessId ? getPlayerById(state, mrw.pendingMrWhiteGuessId) : null;
     const blind = state.hideTitleUntilReveal || (state.gameVariant === "hitster" && state.hitsterSource !== "players");
 
     safeRound = {
-      roundNumber: isMrWhiteVariant ? state.mrWhite.roundNumber : state.roundIndex + 1,
+      roundNumber: isMrWhiteVariant ? mrw.roundNumber : state.roundIndex + 1,
       totalRounds: state.potOrder.length,
-      listenIndex: state.mrWhite?.listenIndex || 0,
+      listenIndex: mrw.listenIndex || 0,
       subPhase: state.roundSubPhase,
       slipDrawn: true,
       revealed,
@@ -1246,11 +1296,34 @@ function buildSanitizedPlayerView(playerId) {
       artwork: slip ? (revealed || !blind ? slip.artwork || "" : "") : "",
       accusedName: revealed ? accused?.name || "" : null,
       mrWhiteName: revealed ? mrWhitePlayer?.name || "" : null,
-      caughtMrWhite: revealed ? Boolean(state.mrWhite?.caughtMrWhite) : false,
-      mrWhiteTheme: revealed ? state.mrWhite?.theme || "" : null,
-      civilianSong: revealed ? state.mrWhite?.civilianSong : null,
-      impostorSong: revealed ? state.mrWhite?.impostorSong : null,
-      speakingOrder: state.mrWhite?.speakingOrder || [],
+      caughtMrWhite: revealed ? Boolean(mrw.caughtMrWhite) : false,
+      mrWhiteTheme: showSongs ? mrw.theme || "" : null,
+      civilianSong: showSongs ? mrw.civilianSong : null,
+      undercoverSong: showSongs ? mrw.undercoverSong || mrw.impostorSong : null,
+      impostorSong: showSongs ? mrw.undercoverSong || mrw.impostorSong : null,
+      speakingOrder: mrw.speakingOrder || [],
+      // Classic 3-group Mr. White public state
+      clueRound: mrw.clueRound || 1,
+      aliveIds: [...aliveSet],
+      eliminated: eliminatedList,
+      tieCandidates: mrw.tieCandidates || [],
+      revoteCount: mrw.revoteCount || 0,
+      lastVoteTally: mrw.lastVoteTally || {},
+      lastEliminatedId: mrw.lastEliminatedId || null,
+      lastEliminatedName: lastElimPlayer?.name || null,
+      lastEliminatedRole: mrw.lastEliminatedId ? mrw.lastEliminatedRole || null : null,
+      lastEliminatedSkipped: Boolean(mrw.lastEliminatedSkipped),
+      pendingMrWhiteGuessId: mrw.pendingMrWhiteGuessId || null,
+      pendingMrWhiteGuessName: pendingGuessPlayer?.name || null,
+      mrWhiteGuessText: mrw.mrWhiteGuessText || "",
+      mrWhiteGuessAutoMatch: mrw.mrWhiteGuessAutoMatch ?? null,
+      remainingUndercovers: aliveStats ? aliveStats.aliveUndercovers : 0,
+      remainingMrWhites: aliveStats ? aliveStats.aliveMrWhites : 0,
+      matchOver,
+      winnerTeam: matchOver ? mrw.winnerTeam : null,
+      winnerReason: matchOver ? mrw.winnerReason || "" : "",
+      winnerIds: matchOver ? mrw.winnerIds || [] : [],
+      allRoles: matchOver ? rolesMap : null,
     };
   }
 
@@ -1268,6 +1341,7 @@ function buildSanitizedPlayerView(playerId) {
     hitsterYearMin: state.hitsterYearMin || 1960,
     hitsterYearMax: state.hitsterYearMax || 2026,
     mrWhiteStyle: state.mrWhiteStyle,
+    mrWhiteLastChanceEnabled: Boolean(state.mrWhiteLastChanceEnabled),
     timerSeconds: state.timerSeconds,
     doubleDownEnabled: state.doubleDownEnabled,
     roundStartedAt: state.roundStartedAt,
@@ -1279,12 +1353,14 @@ function buildSanitizedPlayerView(playerId) {
     myTimeline: state.timelines[playerId] || createStarterTimeline(state.hitsterAnchorYear || 2000),
     myChips: state.doubleDownChips[playerId] ?? 2,
     isMrWhite: showImpostorBadge,
+    myMrWhiteEliminated,
+    myMrWhiteRole: myMrWhiteEliminated || matchOver || isRealMrWhite ? myRole : null,
     secretSong,
-    secretTheme: isMrWhiteVariant && state.mrWhiteStyle === "theme_bring" && !isRealMrWhite ? state.mrWhite?.theme || "" : null,
+    secretTheme: isMrWhiteVariant && state.mrWhiteStyle === "theme_bring" && !isRealMrWhite ? mrw.theme || "" : null,
     currentRound: safeRound,
     myVote: state.currentVotes[playerId] || null,
     myVoteMeta: state.currentVoteMeta[playerId] || {},
-    voteCount: Object.keys(state.currentVotes).length,
+    voteCount: Object.keys(state.currentVotes).filter((vid) => !isClassicMrw || aliveSet.has(vid)).length,
     scores: state.scores,
   };
 }
@@ -1343,6 +1419,26 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
         render();
       }
     },
+    onMrWhiteGuess: (playerId, guessText) => {
+      if (
+        state.phase === "round" &&
+        state.roundSubPhase === "mrwhite_eliminated" &&
+        state.mrWhite?.pendingMrWhiteGuessId === playerId &&
+        guessText
+      ) {
+        const res = submitMrWhiteLastChanceGuess(state, guessText);
+        if (res.matched) {
+          playRevealChord();
+          showToast("Mr. White nailed the Civilians' song!", "success");
+        } else {
+          playVoteLock();
+          showToast(`Mr. White submitted a guess: "${res.guessText}"`);
+        }
+        saveGameState(state);
+        render();
+        syncHostMirrorToLocal().catch(() => {});
+      }
+    },
     onStatusChange: ({ transport }) => {
       runtime.roomTransport = transport;
     },
@@ -1399,6 +1495,12 @@ async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = fa
     hitsterYearMin: state.hitsterYearMin || 1960,
     hitsterYearMax: state.hitsterYearMax || 2026,
     mrWhiteStyle: state.mrWhiteStyle,
+    mrWhiteAutoRoles: Boolean(state.mrWhiteAutoRoles),
+    mrWhiteUndercoverCount: Number(state.mrWhiteUndercoverCount) || 0,
+    mrWhiteMrWhiteCount: Number(state.mrWhiteMrWhiteCount) || 0,
+    mrWhiteLastChanceEnabled: Boolean(state.mrWhiteLastChanceEnabled),
+    mrWhiteProtectFirstSpeaker: Boolean(state.mrWhiteProtectFirstSpeaker),
+    mrWhiteTieRule: state.mrWhiteTieRule || "revote",
     timerSeconds: state.timerSeconds,
     doubleDownEnabled: state.doubleDownEnabled,
     roundStartedAt: state.roundStartedAt,
@@ -1491,6 +1593,21 @@ function startLocalHostMirrorPolling() {
       }
     }
 
+    if (
+      state.phase === "round" &&
+      state.roundSubPhase === "mrwhite_eliminated" &&
+      state.mrWhite?.pendingMrWhiteGuessId &&
+      room.mrWhiteGuessSubmission &&
+      room.mrWhiteGuessSubmission.playerId === state.mrWhite.pendingMrWhiteGuessId &&
+      room.mrWhiteGuessSubmission.submittedAt &&
+      room.mrWhiteGuessSubmission.submittedAt !== runtime.lastHandledGuessStamp
+    ) {
+      runtime.lastHandledGuessStamp = room.mrWhiteGuessSubmission.submittedAt;
+      const res = submitMrWhiteLastChanceGuess(state, room.mrWhiteGuessSubmission.guess);
+      if (res.matched) playRevealChord();
+      changed = true;
+    }
+
     if (changed) {
       saveGameState(state);
       render();
@@ -1567,6 +1684,153 @@ function renderPotVisualHtml(slipCount, maxVisual = 12) {
         <path d="M40 52C62 60 86 64 110 64C134 64 158 60 180 52" stroke="#1ED760" stroke-width="3" stroke-linecap="round" opacity="0.85" />
         <ellipse cx="110" cy="24" rx="84" ry="16" stroke="rgba(245,241,230,0.28)" stroke-width="2" />
       </svg>
+    </div>
+  `;
+}
+
+function renderRoleBadgeHtml(role) {
+  const cls = role === "mr_white" ? "is-mrwhite" : role === "undercover" ? "is-undercover" : "is-civilian";
+  return `<span class="role-badge ${cls}">${esc(getMrWhiteRoleLabel(role))}</span>`;
+}
+
+function buildSongLookupLinksHtml(song) {
+  if (!song || !song.title) return "";
+  const query = `${song.title} ${song.artist || ""}`.trim();
+  const spotifyUrl = buildSpotifyOpenUrl(song);
+  const ytUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+  return `
+    <div class="mrw-song-lookup-row">
+      <a class="mrw-lookup-link" href="${esc(spotifyUrl)}" target="_blank" rel="noopener">Look up on Spotify ↗</a>
+      <a class="mrw-lookup-link" href="${esc(ytUrl)}" target="_blank" rel="noopener">Search YouTube ↗</a>
+    </div>
+  `;
+}
+
+function renderMrWhiteRoleConfigHtml(playerCount, { showHeader = true } = {}) {
+  const hasRealCount = playerCount >= 3;
+  const previewN = hasRealCount ? playerCount : Math.max(5, (Number(state.mrWhiteUndercoverCount) || 0) + (Number(state.mrWhiteMrWhiteCount) || 0) + 3);
+  const counts = computeMrWhiteRoleCounts(previewN, state);
+  const auto = state.mrWhiteAutoRoles !== false;
+
+  const canDecUc = !auto && counts.undercovers > 0 && (counts.undercovers - 1 + counts.mrWhites >= 1);
+  const canIncUc = !auto && (hasRealCount ? counts.undercovers < counts.maxUndercovers : counts.undercovers < 6);
+  const canDecMw = !auto && counts.mrWhites > 0 && (counts.undercovers + counts.mrWhites - 1 >= 1);
+  const canIncMw = !auto && (hasRealCount ? counts.mrWhites < counts.maxMrWhites : counts.mrWhites < 4);
+
+  return `
+    <div class="mrw-role-box">
+      ${showHeader ? `<label style="display:block; font-size: var(--text-sm); font-weight: 600; color: var(--text-muted); margin-bottom: 8px;">Group sizes (Civilians, Undercovers, Mr. White)</label>` : ""}
+      <div class="segmented" role="radiogroup" aria-label="Role balance mode">
+        <input type="radio" name="mrWhiteAutoRoles" id="mrw-roles-auto" value="auto" ${auto ? "checked" : ""} />
+        <label for="mrw-roles-auto">Auto balance</label>
+        <input type="radio" name="mrWhiteAutoRoles" id="mrw-roles-custom" value="custom" ${!auto ? "checked" : ""} />
+        <label for="mrw-roles-custom">Custom counts</label>
+      </div>
+
+      <div class="mrw-role-grid">
+        <div class="mrw-role-tile">
+          ${renderRoleBadgeHtml("civilian")}
+          <div class="mrw-role-count">${hasRealCount ? counts.civilians : auto ? "Auto" : "Rest"}</div>
+          <span class="small-note">Same song (majority)</span>
+        </div>
+
+        <div class="mrw-role-tile">
+          ${renderRoleBadgeHtml("undercover")}
+          ${
+            auto
+              ? `<div class="mrw-role-count">${hasRealCount ? counts.undercovers : "Auto"}</div>`
+              : `<div class="mrw-stepper">
+                  <button type="button" class="mrw-step-btn" data-mrw-step="uc-dec" aria-label="Decrease Undercovers" ${canDecUc ? "" : "disabled"}>−</button>
+                  <span class="mrw-role-count">${counts.undercovers}</span>
+                  <button type="button" class="mrw-step-btn" data-mrw-step="uc-inc" aria-label="Increase Undercovers" ${canIncUc ? "" : "disabled"}>+</button>
+                </div>`
+          }
+          <span class="small-note">Related twin song</span>
+        </div>
+
+        <div class="mrw-role-tile">
+          ${renderRoleBadgeHtml("mr_white")}
+          ${
+            auto
+              ? `<div class="mrw-role-count">${hasRealCount ? counts.mrWhites : "Auto"}</div>`
+              : `<div class="mrw-stepper">
+                  <button type="button" class="mrw-step-btn" data-mrw-step="mw-dec" aria-label="Decrease Mr. White" ${canDecMw ? "" : "disabled"}>−</button>
+                  <span class="mrw-role-count">${counts.mrWhites}</span>
+                  <button type="button" class="mrw-step-btn" data-mrw-step="mw-inc" aria-label="Increase Mr. White" ${canIncMw ? "" : "disabled"}>+</button>
+                </div>`
+          }
+          <span class="small-note">No song (bluff!)</span>
+        </div>
+      </div>
+
+      <p class="small-note" style="margin-top: 10px;">
+        ${
+          hasRealCount
+            ? `With <strong>${playerCount} players</strong>: ${counts.civilians} Civilian${counts.civilians === 1 ? "" : "s"}, ${counts.undercovers} Undercover${counts.undercovers === 1 ? "" : "s"}, and ${counts.mrWhites} Mr. White. Undercovers are always fewer than Civilians.`
+            : auto
+              ? "Auto balance scales roles cleanly once players join (e.g., 4–6 players: 1 Undercover + 1 Mr. White; 7–9 players: 2 Undercovers + 1 Mr. White). You can also fine-tune counts in the Live Lobby!"
+              : "Civilians always stay the majority (at least 2 and always more than Undercovers). Counts clamp automatically once everyone joins."
+        }
+      </p>
+    </div>
+  `;
+}
+
+function wireMrWhiteRoleConfigListeners() {
+  dom.main.querySelectorAll('input[name="mrWhiteAutoRoles"]').forEach((r) => {
+    r.addEventListener("change", (e) => {
+      const nextAuto = e.target.value === "auto";
+      if (!nextAuto && state.mrWhiteAutoRoles) {
+        const cur = computeMrWhiteRoleCounts(Math.max(4, state.players.length), state);
+        state.mrWhiteUndercoverCount = cur.undercovers;
+        state.mrWhiteMrWhiteCount = cur.mrWhites;
+      }
+      state.mrWhiteAutoRoles = nextAuto;
+      persistAndRender();
+    });
+  });
+
+  dom.main.querySelectorAll("[data-mrw-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const action = btn.dataset.mrwStep;
+      const previewN = state.players.length >= 3 ? state.players.length : 5;
+      const cur = computeMrWhiteRoleCounts(previewN, state);
+      let nextUc = cur.undercovers;
+      let nextMw = cur.mrWhites;
+      if (action === "uc-dec") nextUc = Math.max(0, nextUc - 1);
+      if (action === "uc-inc") nextUc = nextUc + 1;
+      if (action === "mw-dec") nextMw = Math.max(0, nextMw - 1);
+      if (action === "mw-inc") nextMw = nextMw + 1;
+      setMrWhiteManualCounts(state, nextUc, nextMw);
+      persistAndRender();
+    });
+  });
+}
+
+function renderMrWhiteEliminatedListHtml(eliminated, players) {
+  if (!Array.isArray(eliminated) || eliminated.length === 0) return "";
+  const byId = new Map((players || []).map((p) => [p.id, p]));
+  return `
+    <div class="section-block">
+      <h3>Eliminated players (${eliminated.length})</h3>
+      <ul class="leaderboard-list">
+        ${eliminated
+          .map((e) => {
+            const p = byId.get(e.playerId);
+            return `
+              <li class="leaderboard-row mrw-elim-row">
+                <div class="player-identity">
+                  <span class="player-avatar" style="background-color: ${esc(p?.color || "#666")}">${esc(getInitials(p?.name || "?"))}</span>
+                  <div>
+                    <div class="player-name">${esc(p?.name || "Player")}</div>
+                    <div class="small-note">Voted out in Round ${e.clueRound || 1}${e.votesReceived ? ` (${e.votesReceived} ${e.votesReceived === 1 ? "vote" : "votes"})` : ""}</div>
+                  </div>
+                </div>
+                ${renderRoleBadgeHtml(e.role)}
+              </li>`;
+          })
+          .join("")}
+      </ul>
     </div>
   `;
 }
@@ -1659,7 +1923,7 @@ function renderLobby() {
               </svg>
             </span>
             <h2>Music Mr. White</h2>
-            <p class="small-note">Two closely related songs: everyone secretly gets the same song except 1 hidden Mr. White who gets a close twin (or no song at all).</p>
+            <p class="small-note">Three secret groups: Civilians share a song, Undercovers get a close twin song, and Mr. White gets no song at all. Give clues, vote players out, and reveal roles each round.</p>
             <span class="mode-card-cta">Configure Mr. White →</span>
           </button>
         </div>
@@ -1722,12 +1986,10 @@ function renderDedicatedModeSetup() {
     mr_white: {
       h1: "Music Mr. White",
       sub:
-        state.mrWhiteStyle === "song_pair"
-          ? "Everyone secretly gets the same song except 1 hidden impostor who gets a closely related twin song. Give clues and vote them out."
-          : state.mrWhiteStyle === "blank_song"
-            ? "Everyone secretly gets the same song except 1 Mr. White who gets no song at all and must bluff."
-            : "Everyone gets the same secret music theme except 1 Mr. White. Each player brings 1 song, then vote out who didn't know the theme.",
-      demoLabel: "Try 4-player Mr. White demo",
+        state.mrWhiteStyle === "theme_bring"
+          ? "Everyone gets the same secret music theme except 1 Mr. White. Each player brings 1 song, then vote out who didn't know the theme."
+          : "Three groups: Civilians share one song, Undercovers get a close twin song, and Mr. White gets no song. Give one clue per round, vote someone out, and unmask their role.",
+      demoLabel: "Try 5-player Mr. White demo",
       startPass: state.mrWhiteStyle === "theme_bring" ? "Deal secret themes" : "Deal secret song cards",
     },
   }[variant];
@@ -1919,38 +2181,43 @@ function renderDedicatedModeSetup() {
       </div>
     `;
   } else if (variant === "mr_white") {
+    const isClassic = state.mrWhiteStyle !== "theme_bring";
     modeOptionsHtml = `
       <div class="field">
-        <label>Mr. White variant</label>
-        <div class="segmented" role="radiogroup" aria-label="Mr. White variant">
-          <input type="radio" name="mrWhiteStyle" id="mrw-pair" value="song_pair" ${state.mrWhiteStyle === "song_pair" ? "checked" : ""} />
-          <label for="mrw-pair">2 Close Songs</label>
-          <input type="radio" name="mrWhiteStyle" id="mrw-blank" value="blank_song" ${state.mrWhiteStyle === "blank_song" ? "checked" : ""} />
-          <label for="mrw-blank">Blank Mr. White</label>
-          <input type="radio" name="mrWhiteStyle" id="mrw-theme" value="theme_bring" ${state.mrWhiteStyle === "theme_bring" ? "checked" : ""} />
-          <label for="mrw-theme">Secret Theme</label>
+        <label>Mr. White game style</label>
+        <div class="segmented" role="radiogroup" aria-label="Mr. White game style">
+          <input type="radio" name="mrWhiteStyle" id="mrw-classic" value="classic" ${isClassic ? "checked" : ""} />
+          <label for="mrw-classic">Classic 3-Group Cards</label>
+          <input type="radio" name="mrWhiteStyle" id="mrw-theme" value="theme_bring" ${!isClassic ? "checked" : ""} />
+          <label for="mrw-theme">Secret Theme (Bring Songs)</label>
         </div>
       </div>
 
       ${
-        state.mrWhiteStyle === "theme_bring"
+        !isClassic
           ? `<div class="field" style="margin-top: 14px;">
               <label for="mrwhite-custom-theme">Custom secret theme (optional — leave blank for random)</label>
               <input type="text" id="mrwhite-custom-theme" class="text-input" placeholder="e.g. 90s Eurodance, Karaoke Ballads" value="${esc(state.mrWhiteCustomTheme || "")}" maxlength="80" />
             </div>`
-          : `<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 14px;">
+          : `${renderMrWhiteRoleConfigHtml(isLiveLobby ? 0 : state.players.length)}
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 14px;">
               <div class="field">
-                <label for="mrw-song-a">Custom Club Song (optional)</label>
-                <input type="text" id="mrw-song-a" class="text-input" placeholder="Blank = random hit pair" value="${esc(state.mrWhiteCustomSongA || "")}" maxlength="90" />
+                <label for="mrw-song-a">Custom Civilian Song (optional)</label>
+                <input type="text" id="mrw-song-a" class="text-input" placeholder="Blank = random hit pair (Title - Artist)" value="${esc(state.mrWhiteCustomSongA || "")}" maxlength="90" />
               </div>
-              ${
-                state.mrWhiteStyle === "song_pair"
-                  ? `<div class="field">
-                      <label for="mrw-song-b">Custom Twin Song (optional)</label>
-                      <input type="text" id="mrw-song-b" class="text-input" placeholder="Blank = random twin hit" value="${esc(state.mrWhiteCustomSongB || "")}" maxlength="90" />
-                    </div>`
-                  : ""
-              }
+              <div class="field">
+                <label for="mrw-song-b">Custom Undercover Song (optional)</label>
+                <input type="text" id="mrw-song-b" class="text-input" placeholder="Blank = random twin hit (Title - Artist)" value="${esc(state.mrWhiteCustomSongB || "")}" maxlength="90" />
+              </div>
+            </div>
+            <div class="field" style="margin-top: 14px;">
+              <label>If votes are tied</label>
+              <div class="segmented" role="radiogroup" aria-label="Voting tie rule">
+                <input type="radio" name="mrWhiteTieRule" id="mrw-tie-revote" value="revote" ${state.mrWhiteTieRule !== "skip" ? "checked" : ""} />
+                <label for="mrw-tie-revote">Revote tied players</label>
+                <input type="radio" name="mrWhiteTieRule" id="mrw-tie-skip" value="skip" ${state.mrWhiteTieRule === "skip" ? "checked" : ""} />
+                <label for="mrw-tie-skip">No elimination</label>
+              </div>
             </div>`
       }
     `;
@@ -2037,13 +2304,30 @@ function renderDedicatedModeSetup() {
           <div style="margin-top: 12px;">${modeOptionsHtml}</div>
 
           <div style="margin-top: 16px;">
-            <label class="switch-row">
-              <span class="switch-copy">
-                <span class="switch-title">Double Down chips</span>
-                <span class="switch-desc">2 chips per player: bet for bonus points if right, or -1 pt if wrong.</span>
-              </span>
-              <input type="checkbox" class="switch-input" id="toggle-doubledown" ${state.doubleDownEnabled ? "checked" : ""} />
-            </label>
+            ${
+              !(variant === "mr_white" && state.mrWhiteStyle !== "theme_bring")
+                ? `<label class="switch-row">
+                    <span class="switch-copy">
+                      <span class="switch-title">Double Down chips</span>
+                      <span class="switch-desc">2 chips per player: bet for bonus points if right, or -1 pt if wrong.</span>
+                    </span>
+                    <input type="checkbox" class="switch-input" id="toggle-doubledown" ${state.doubleDownEnabled ? "checked" : ""} />
+                  </label>`
+                : `<label class="switch-row">
+                    <span class="switch-copy">
+                      <span class="switch-title">Last-chance song guess</span>
+                      <span class="switch-desc">When Mr. White is voted out, they get one shot to guess the Civilians' song and steal the win.</span>
+                    </span>
+                    <input type="checkbox" class="switch-input" id="toggle-mrw-lastchance" ${state.mrWhiteLastChanceEnabled ? "checked" : ""} />
+                  </label>
+                  <label class="switch-row">
+                    <span class="switch-copy">
+                      <span class="switch-title">First-speaker protection</span>
+                      <span class="switch-desc">Mr. White never has to speak first in Round 1 so they can hear at least one clue first.</span>
+                    </span>
+                    <input type="checkbox" class="switch-input" id="toggle-mrw-firstspeaker" ${state.mrWhiteProtectFirstSpeaker ? "checked" : ""} />
+                  </label>`
+            }
 
             ${
               variant === "guilty_pot"
@@ -2230,6 +2514,27 @@ function renderDedicatedModeSetup() {
       persistAndRender();
     });
   });
+
+  dom.main.querySelectorAll('input[name="mrWhiteTieRule"]').forEach((r) => {
+    r.addEventListener("change", (e) => {
+      state.mrWhiteTieRule = e.target.value;
+      persistAndRender();
+    });
+  });
+
+  document.getElementById("toggle-mrw-lastchance")?.addEventListener("change", (e) => {
+    state.mrWhiteLastChanceEnabled = e.target.checked;
+    persistAndRender();
+  });
+
+  document.getElementById("toggle-mrw-firstspeaker")?.addEventListener("change", (e) => {
+    state.mrWhiteProtectFirstSpeaker = e.target.checked;
+    persistAndRender();
+  });
+
+  if (variant === "mr_white" && state.mrWhiteStyle !== "theme_bring") {
+    wireMrWhiteRoleConfigListeners();
+  }
 
   document.getElementById("mrwhite-custom-theme")?.addEventListener("input", (e) => {
     state.mrWhiteCustomTheme = e.target.value;
@@ -2484,7 +2789,7 @@ function renderCollect() {
             ? `
           <form class="input-row" id="song-search-form" style="margin-top: 12px;">
             <label for="song-search-input" class="sr-only">Search song or paste Spotify link</label>
-            <input type="text" id="song-search-input" class="text-input" placeholder="${runtime.spotifyConnected ? "Search Spotify or paste a Spotify song link" : "Search song & artist, or paste a Spotify link"}" value="${esc(runtime.searchQuery)}" autocomplete="off" />
+            <input type="text" id="song-search-input" class="text-input" placeholder="Search song, or paste a Spotify or YouTube link" value="${esc(runtime.searchQuery)}" autocomplete="off" />
             <button type="submit" class="btn-secondary">${runtime.searchLoading ? "Searching..." : "Search"}</button>
           </form>
           ${renderSearchResultsHtml()}
@@ -2576,7 +2881,7 @@ function renderSearchResultsHtml() {
           ${t.artwork ? `<img class="search-thumb" src="${esc(t.artwork)}" alt="" />` : `<span class="search-thumb" aria-hidden="true"></span>`}
           <span class="search-info">
             <span class="search-title">${esc(t.title)}</span>
-            <span class="search-artist">${esc(t.artist)}${t.releaseYear ? ` · ${t.releaseYear}` : ""}</span>
+            <span class="search-artist">${esc(t.artist)}${t.source === "youtube" ? " · YouTube" : ""}${t.releaseYear ? ` · ${t.releaseYear}` : ""}</span>
           </span>
           <span class="search-action-text">Drop in pot</span>
         </button>`
@@ -2590,15 +2895,14 @@ function wireSongEntryListeners(playerId, onAdded) {
   const searchForm = document.getElementById("song-search-form");
   const searchInput = document.getElementById("song-search-input");
 
-  searchForm?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const q = searchInput.value.trim();
-    runtime.searchQuery = q;
-    if (!q) return;
+  const runSearch = async (q) => {
+    const trimmed = String(q || "").trim();
+    runtime.searchQuery = trimmed;
+    if (!trimmed) return;
     runtime.searchLoading = true;
     render();
     try {
-      const results = await searchTracksUnified(q, runtime.spotifyConnected);
+      const results = await searchTracksUnified(trimmed, runtime.spotifyConnected);
       runtime.searchResults = results;
       if (results.length === 0) {
         runtime.manualEntryOpen = true;
@@ -2612,6 +2916,20 @@ function wireSongEntryListeners(playerId, onAdded) {
       runtime.searchLoading = false;
       render();
     }
+  };
+
+  searchForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await runSearch(searchInput.value);
+  });
+
+  searchInput?.addEventListener("paste", () => {
+    window.setTimeout(() => {
+      const val = searchInput.value.trim();
+      if (parseYouTubeVideoId(val) || val.includes("open.spotify.com/track/") || val.startsWith("spotify:track:")) {
+        runSearch(val);
+      }
+    }, 30);
   });
 
   dom.main.querySelectorAll("[data-pick-track]").forEach((btn) => {
@@ -2722,6 +3040,15 @@ function renderCollectRoomHost() {
               : `<p class="small-note" style="margin-top: 8px;">Waiting for players to enter Game PIN ${esc(pinFormatted)}...</p>`
           }
         </div>
+
+        ${
+          isClassicMrWhite(state)
+            ? `<div class="section-block">
+                <h2>Group setup</h2>
+                ${renderMrWhiteRoleConfigHtml(state.players.length, { showHeader: false })}
+              </div>`
+            : ""
+        }
       </div>
 
       <aside class="surface-panel pot-stage">
@@ -2742,6 +3069,10 @@ function renderCollectRoomHost() {
       </aside>
     </section>
   `;
+
+  if (isClassicMrWhite(state)) {
+    wireMrWhiteRoleConfigListeners();
+  }
 
   document.getElementById("btn-copy-pin")?.addEventListener("click", async () => {
     try {
@@ -3064,7 +3395,15 @@ function renderMrWhiteRound() {
             </div>
           </article>
 
-          ${slip?.previewUrl ? `<audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>` : ""}
+          ${
+            slip?.youtubeId
+              ? `<div class="youtube-embed-wrap">
+                  <iframe class="youtube-embed-frame" src="${esc(buildYouTubeEmbedUrl(slip.youtubeId, { autoplay: true }))}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen title="YouTube player"></iframe>
+                </div>`
+              : slip?.previewUrl
+                ? `<audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>`
+                : ""
+          }
 
           <div class="hitster-qr-box">
             <div class="qr-frame">${qrSvg}</div>
@@ -3281,10 +3620,14 @@ function renderMrWhiteRound() {
 function renderRoundPlaying(slip, pinBadgeText) {
   const isHitster = state.gameVariant === "hitster";
   const blind = state.hideTitleUntilReveal || (isHitster && state.hitsterSource !== "players");
+  const isYouTube = Boolean(slip.youtubeId);
   const spotifyOpenUrl = buildSpotifyOpenUrl(slip);
   const spotifyAppLink = buildSpotifyAppDeepLink(slip);
   const spotifyEmbedUrl = buildSpotifyEmbedUrl(slip);
-  const qrSvg = renderQRSvg(spotifyOpenUrl, { ariaLabel: `Open ${slip.title} on Spotify` });
+  const youtubeWatchUrl = isYouTube ? buildYouTubeWatchUrl(slip.youtubeId) : buildYouTubeSearchUrl(slip);
+  const youtubeEmbedUrl = isYouTube ? buildYouTubeEmbedUrl(slip.youtubeId, { autoplay: true }) : "";
+  const qrTargetUrl = isYouTube ? youtubeWatchUrl : spotifyOpenUrl;
+  const qrSvg = renderQRSvg(qrTargetUrl, { ariaLabel: `Open ${slip.title} on ${isYouTube ? "YouTube" : "Spotify"}` });
   const votedCount = Object.keys(state.currentVotes).length;
   const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
 
@@ -3335,24 +3678,46 @@ function renderRoundPlaying(slip, pinBadgeText) {
         }
 
         ${
-          slip.previewUrl
-            ? `<div>
-                <p class="small-note" style="margin-bottom: 6px;">Now playing preview (auto-started)</p>
-                <audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>
+          isYouTube
+            ? `<div class="youtube-embed-wrap">
+                <iframe class="youtube-embed-frame" src="${esc(youtubeEmbedUrl)}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen title="YouTube player"></iframe>
+                ${
+                  blind
+                    ? `<div class="youtube-blind-mask">
+                        <h3>Blind audio playing from YouTube</h3>
+                        <p class="small-note" style="margin: 0 auto;">Video and song title stay hidden until reveal.</p>
+                      </div>`
+                    : ""
+                }
               </div>`
-            : ""
+            : slip.previewUrl
+              ? `<div>
+                  <p class="small-note" style="margin-bottom: 6px;">Now playing preview (auto-started)</p>
+                  <audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>
+                </div>`
+              : ""
         }
 
-        ${spotifyEmbedUrl && !blind ? `<iframe class="spotify-embed-frame" src="${esc(spotifyEmbedUrl)}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" title="Spotify player"></iframe>` : ""}
+        ${!isYouTube && spotifyEmbedUrl && !blind ? `<iframe class="spotify-embed-frame" src="${esc(spotifyEmbedUrl)}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" title="Spotify player"></iframe>` : ""}
 
         <div class="hitster-qr-box">
           <div class="qr-frame">${qrSvg}</div>
           <div style="flex: 1; min-width: 0;">
-            <h3>Scan or open in Spotify</h3>
-            <p class="small-note" style="margin-bottom: 12px;">Scan with any phone camera just like Hitster, or open Spotify directly on this host device.</p>
+            <h3>${isYouTube ? "Scan or open on YouTube" : "Scan or open in Spotify"}</h3>
+            <p class="small-note" style="margin-bottom: 12px;">${
+              isYouTube
+                ? "Added via YouTube link. Scan with any phone or open directly in YouTube."
+                : "Scan with any phone camera just like Hitster, or launch Spotify or YouTube on this device."
+            }</p>
             <div class="qr-actions">
-              <a class="btn-secondary" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Open in Spotify</a>
-              <a class="text-btn" href="${esc(spotifyAppLink)}">Desktop app link</a>
+              ${
+                isYouTube
+                  ? `<a class="btn-secondary" href="${esc(youtubeWatchUrl)}" target="_blank" rel="noopener">Open on YouTube</a>
+                     <a class="text-btn" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Find on Spotify</a>`
+                  : `<a class="btn-secondary" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Open in Spotify</a>
+                     <a class="text-btn" href="${esc(youtubeWatchUrl)}" target="_blank" rel="noopener">YouTube</a>
+                     <a class="text-btn" href="${esc(spotifyAppLink)}">Desktop app</a>`
+              }
             </div>
           </div>
         </div>
@@ -3830,12 +4195,13 @@ function renderFinished() {
               ${playedTracks
                 .map((r) => {
                   const owner = r.ownerId || r.playerId ? getPlayerById(state, r.ownerId || r.playerId) : null;
-                  const url = buildSpotifyOpenUrl(r);
+                  const url = r.youtubeId ? buildYouTubeWatchUrl(r.youtubeId) : buildSpotifyOpenUrl(r);
+                  const linkLabel = r.youtubeId ? "YouTube" : "Spotify";
                   return `
                   <tr>
                     <td><strong>${esc(r.title)}</strong><br /><span class="small-note">${esc(r.artist)}</span></td>
                     <td>${esc(owner ? owner.name : r.releaseYear ? String(r.releaseYear) : "Club track")}</td>
-                    <td><a href="${esc(url)}" target="_blank" rel="noopener">Open</a></td>
+                    <td><a href="${esc(url)}" target="_blank" rel="noopener">${linkLabel}</a></td>
                   </tr>`;
                 })
                 .join("")}
@@ -4066,7 +4432,7 @@ function renderPhoneClient() {
         ${
           remaining > 0 && (!isMrWhiteTheme || room.isMrWhite || room.secretTheme)
             ? `<form class="input-row" id="phone-search-form" style="margin-top: 14px;">
-                <input type="text" id="phone-search-input" class="text-input" placeholder="Search song or paste Spotify link" value="${esc(runtime.searchQuery)}" />
+                <input type="text" id="phone-search-input" class="text-input" placeholder="Search song, or paste a Spotify or YouTube link" value="${esc(runtime.searchQuery)}" />
                 <button type="submit" class="btn-secondary">${runtime.searchLoading ? "..." : "Search"}</button>
               </form>
               ${renderSearchResultsHtml()}
@@ -4103,16 +4469,28 @@ function renderPhoneClient() {
         showToast(err.message || "Could not sync slip.", "error");
       }
     };
-    document.getElementById("phone-search-form")?.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const q = document.getElementById("phone-search-input").value.trim();
-      runtime.searchQuery = q;
-      if (!q) return;
+    const runPhoneSearch = async (q) => {
+      const trimmed = String(q || "").trim();
+      runtime.searchQuery = trimmed;
+      if (!trimmed) return;
       runtime.searchLoading = true;
       renderPhoneClient();
-      runtime.searchResults = await searchTracksUnified(q, false);
+      runtime.searchResults = await searchTracksUnified(trimmed, false);
       runtime.searchLoading = false;
       renderPhoneClient();
+    };
+    document.getElementById("phone-search-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await runPhoneSearch(document.getElementById("phone-search-input").value);
+    });
+    const phoneSearchInp = document.getElementById("phone-search-input");
+    phoneSearchInp?.addEventListener("paste", () => {
+      window.setTimeout(() => {
+        const val = phoneSearchInp.value.trim();
+        if (parseYouTubeVideoId(val) || val.includes("open.spotify.com/track/") || val.startsWith("spotify:track:")) {
+          runPhoneSearch(val);
+        }
+      }, 30);
     });
     dom.main.querySelectorAll("[data-pick-track]").forEach((btn) => {
       btn.addEventListener("click", async () => {

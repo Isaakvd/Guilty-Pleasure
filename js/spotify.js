@@ -12,6 +12,8 @@
  *    - Direct Spotify app links + Hitster-style QR targets + Spotify Embed player URLs
  */
 
+import { lookupYouTubeTrack, parseYouTubeVideoId } from "./youtube.js";
+
 export const DEFAULT_SPOTIFY_CLIENT_ID = "f06a94ee78534e6ebd63214dc1a96097";
 
 const STORAGE_CLIENT_ID = "songpot_spotify_client_id";
@@ -529,6 +531,26 @@ export async function getSpotifyPlaylistTracks(playlistId, { maxTracks = 200 } =
   return collected;
 }
 
+/**
+ * Fetches tracks from a public Spotify playlist via local server.py fallback
+ * when the host has not signed into Spotify OAuth.
+ */
+export async function getPublicSpotifyPlaylistTracks(playlistId) {
+  const resp = await fetch(`./api/spotify-playlist?id=${encodeURIComponent(playlistId)}`);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || "Connect Spotify to import this playlist.");
+  }
+  return {
+    meta: data.playlist || {
+      id: playlistId,
+      name: "Spotify Playlist",
+      url: `https://open.spotify.com/playlist/${playlistId}`,
+    },
+    tracks: Array.isArray(data.tracks) ? data.tracks : [],
+  };
+}
+
 const REISSUE_PATTERN =
   /\b(remaster(?:ed)?|greatest\s+hits|best\s+of|anthology|collection|essential|anniversary|deluxe|compilation|ultimate|definitive|platinum|gold\b|reissue|super\s+hits|top\s+\d+|hits\s+of|classics|very\s+best|complete|now\s+that'?s\s+what|soundtrack|singles|box\s+set|expanded)\b/i;
 
@@ -878,6 +900,25 @@ export async function searchTracksUnified(query, isSpotifyConnected) {
   const trimmed = String(query || "").trim();
   if (!trimmed) return [];
 
+  // 1) Check if user pasted a YouTube / YouTube Music link
+  const ytId = parseYouTubeVideoId(trimmed);
+  if (ytId) {
+    const ytTrack = await lookupYouTubeTrack(ytId);
+    // Quietly enrich releaseYear if catalog recognizes the track (handy for Hitster!)
+    if (ytTrack.title && ytTrack.title !== "YouTube Track") {
+      try {
+        const match = await searchFallbackCatalog(`${ytTrack.title} ${ytTrack.artist}`);
+        if (match.length > 0 && match[0].releaseYear) {
+          ytTrack.releaseYear = match[0].releaseYear;
+        }
+      } catch {
+        // Optional enrichment
+      }
+    }
+    return [ytTrack];
+  }
+
+  // 2) Check if user pasted a Spotify track URL or URI
   const spotifyId = parseSpotifyTrackLink(trimmed);
   if (spotifyId) {
     try {

@@ -974,6 +974,38 @@ p:last-child {
   background-color: var(--bg);
 }
 
+.youtube-embed-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  overflow: hidden;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.youtube-embed-frame {
+  width: 100%;
+  height: 100%;
+  border: none;
+  display: block;
+}
+
+.youtube-blind-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
+  text-align: center;
+  background-color: #101512;
+  color: var(--text);
+}
+
 .preview-audio {
   width: 100%;
   height: 40px;
@@ -1409,6 +1441,188 @@ p:last-child {
 .mrwhite-role-card.is-impostor {
   border-color: rgba(255, 107, 74, 0.55);
   background-color: var(--coral-soft);
+}
+
+.mrwhite-role-card.is-undercover {
+  border-color: rgba(245, 184, 46, 0.55);
+  background-color: rgba(245, 184, 46, 0.14);
+}
+
+.mrwhite-role-card.is-tie {
+  border-color: rgba(77, 163, 255, 0.52);
+  background-color: rgba(77, 163, 255, 0.12);
+}
+
+.role-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.role-badge.is-civilian {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(30, 215, 96, 0.35);
+}
+
+.role-badge.is-undercover {
+  background-color: rgba(245, 184, 46, 0.16);
+  color: #f5b82e;
+  border: 1px solid rgba(245, 184, 46, 0.4);
+}
+
+.role-badge.is-mrwhite {
+  background-color: var(--coral-soft);
+  color: var(--coral);
+  border: 1px solid rgba(255, 107, 74, 0.45);
+}
+
+.mrw-role-box {
+  margin-top: 14px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.mrw-role-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+@media (max-width: 560px) {
+  .mrw-role-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mrw-role-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 10px;
+  border-radius: var(--radius-sm);
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  text-align: center;
+}
+
+.mrw-role-count {
+  font-family: var(--font-display);
+  font-size: 1.6rem;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--text);
+}
+
+.mrw-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mrw-step-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background-color: var(--surface-2);
+  color: var(--text);
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.mrw-step-btn:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+  border-color: var(--accent);
+}
+
+.mrw-step-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.mrw-status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.mrw-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background-color: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mrw-elim-row {
+  opacity: 0.78;
+}
+
+.mrw-song-lookup-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed rgba(19, 24, 21, 0.2);
+}
+
+.mrw-lookup-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background-color: rgba(19, 24, 21, 0.08);
+  color: var(--paper-ink);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.mrw-lookup-link:hover {
+  background-color: rgba(19, 24, 21, 0.16);
+  text-decoration: none;
+}
+
+.mrw-songs-pair-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.mrw-song-reveal-card {
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .voter-row-stack {

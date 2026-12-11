@@ -17,6 +17,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import random
+import re
 import socket
 import string
 import threading
@@ -186,6 +187,24 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                 self.send_json(502, {"tracks": [], "error": str(exc)})
             return
 
+        if path == "/api/youtube-oembed":
+            target_url = (qs.get("url") or [""])[0].strip()
+            if not (target_url.startswith("https://www.youtube.com/") or target_url.startswith("https://youtu.be/") or target_url.startswith("https://music.youtube.com/")):
+                self.send_json(400, {"error": "Expected a YouTube URL"})
+                return
+            try:
+                encoded = urllib.parse.urlencode({"url": target_url, "format": "json"})
+                data = fetch_json_url(f"https://www.youtube.com/oembed?{encoded}", timeout=6)
+                self.send_json(200, {
+                    "ok": True,
+                    "title": data.get("title") or "",
+                    "author": data.get("author_name") or "",
+                    "thumbnail": data.get("thumbnail_url") or "",
+                })
+            except Exception as exc:
+                self.send_json(502, {"ok": False, "error": str(exc)})
+            return
+
         if path == "/api/oembed":
             target_url = (qs.get("url") or [""])[0].strip()
             if not target_url.startswith("https://open.spotify.com/"):
@@ -200,6 +219,107 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                     "author": data.get("author_name") or "",
                     "thumbnail": data.get("thumbnail_url") or "",
                     "html": data.get("html") or "",
+                })
+            except Exception as exc:
+                self.send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/audio-proxy":
+            target_url = (qs.get("url") or [""])[0].strip()
+            allowed_prefixes = (
+                "https://audio-ssl.itunes.apple.com/",
+                "https://p.scdn.co/",
+                "https://cdnt-preview.dzcdn.net/",
+            )
+            if not target_url.startswith(allowed_prefixes):
+                self.send_json(400, {"error": "Unsupported audio preview host"})
+                return
+            try:
+                req = urllib.request.Request(
+                    target_url,
+                    headers={"User-Agent": "SongPotClubApp/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    audio_bytes = resp.read()
+                    content_type = resp.headers.get("Content-Type") or "audio/mp4"
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(audio_bytes)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(audio_bytes)
+            except Exception as exc:
+                self.send_json(502, {"error": str(exc)})
+            return
+
+        if path == "/api/spotify-playlist":
+            playlist_id = (qs.get("id") or [""])[0].strip()
+            if not re.fullmatch(r"[A-Za-z0-9]{16,32}", playlist_id):
+                self.send_json(400, {"ok": False, "error": "Invalid Spotify playlist ID"})
+                return
+            try:
+                embed_url = f"https://open.spotify.com/embed/playlist/{playlist_id}"
+                req = urllib.request.Request(
+                    embed_url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                        "Accept": "text/html,application/xhtml+xml",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    html = resp.read().decode("utf-8", errors="replace")
+                m = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+                if not m:
+                    self.send_json(502, {"ok": False, "error": "Could not read public playlist tracks. Connect Spotify to import private or restricted playlists."})
+                    return
+                next_data = json.loads(m.group(1))
+                entity = (
+                    next_data.get("props", {})
+                    .get("pageProps", {})
+                    .get("state", {})
+                    .get("data", {})
+                    .get("entity", {})
+                )
+                name = entity.get("name") or entity.get("title") or "Spotify Playlist"
+                owner_name = entity.get("subtitle") or ""
+                track_list = entity.get("trackList") or []
+                tracks = []
+                seen = set()
+                for item in track_list:
+                    title = str(item.get("title") or "").strip()
+                    artist = str(item.get("subtitle") or "").replace("\u00a0", " ").strip()
+                    if not title or not artist:
+                        continue
+                    uri = str(item.get("uri") or "")
+                    tid = uri.split(":")[-1] if uri.startswith("spotify:track:") else ""
+                    dedupe_key = tid or f"{title.lower()}::{artist.lower()}"
+                    if dedupe_key in seen:
+                        continue
+                    seen.add(dedupe_key)
+                    preview_url = (item.get("audioPreview") or {}).get("url") or ""
+                    tracks.append({
+                        "title": title,
+                        "artist": artist,
+                        "album": "",
+                        "artwork": "",
+                        "releaseYear": None,
+                        "spotifyId": tid,
+                        "spotifyUri": uri or (f"spotify:track:{tid}" if tid else ""),
+                        "spotifyUrl": f"https://open.spotify.com/track/{tid}" if tid else "",
+                        "previewUrl": preview_url,
+                        "durationMs": int(item.get("duration") or 0),
+                        "source": "spotify-public-playlist",
+                    })
+                self.send_json(200, {
+                    "ok": True,
+                    "playlist": {
+                        "id": playlist_id,
+                        "name": name,
+                        "ownerName": owner_name,
+                        "url": f"https://open.spotify.com/playlist/{playlist_id}",
+                        "trackCount": len(tracks),
+                    },
+                    "tracks": tracks,
                 })
             except Exception as exc:
                 self.send_json(502, {"ok": False, "error": str(exc)})
@@ -329,6 +449,8 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                             "spotifyId": str(slip.get("spotifyId", ""))[:64],
                             "spotifyUri": str(slip.get("spotifyUri", ""))[:96],
                             "spotifyUrl": str(slip.get("spotifyUrl", ""))[:200],
+                            "youtubeId": str(slip.get("youtubeId", ""))[:32],
+                            "youtubeUrl": str(slip.get("youtubeUrl", ""))[:200],
                             "previewUrl": str(slip.get("previewUrl", ""))[:500],
                         })
                     self.send_json(200, {"ok": True, "room": build_player_view(room, player_id)})
@@ -346,9 +468,42 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                         "timelineSlot": body.get("timelineSlot"),
                         "artistGuess": str(body.get("artistGuess") or "")[:80],
                         "titleGuess": str(body.get("titleGuess") or "")[:80],
+                        "guessA": str(body.get("guessA") or "")[:90],
+                        "guessB": str(body.get("guessB") or "")[:90],
+                        "entryId": str(body.get("entryId") or "")[:64],
                         "doubleDown": bool(body.get("doubleDown")),
                     }
                     self.send_json(200, {"ok": True, "room": build_player_view(room, voter_id)})
+                    return
+
+                if action == "action":
+                    player_id = str(body.get("playerId", ""))
+                    if not player_id:
+                        self.send_json(400, {"error": "Player ID is required"})
+                        return
+                    queue = room.setdefault("actions", [])
+                    queue.append({
+                        "id": "act_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=8)),
+                        "playerId": player_id,
+                        "action": str(body.get("action") or "")[:40],
+                        "payload": body.get("payload") or {},
+                    })
+                    room["actions"] = queue[-100:]
+                    self.send_json(200, {"ok": True, "room": build_player_view(room, player_id)})
+                    return
+
+                if action == "mrwhite_guess":
+                    player_id = str(body.get("playerId", ""))
+                    guess = str(body.get("guess", "")).strip()[:120]
+                    if not player_id or not guess:
+                        self.send_json(400, {"error": "Player ID and guess are required"})
+                        return
+                    room["mrWhiteGuessSubmission"] = {
+                        "playerId": player_id,
+                        "guess": guess,
+                        "submittedAt": time.time(),
+                    }
+                    self.send_json(200, {"ok": True, "room": build_player_view(room, player_id)})
                     return
 
                 if action == "sync":
@@ -357,16 +512,22 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                         "phase", "gameVariant", "hitsterSource", "hitsterStyle", "hitsterAlsoGuessOwner",
                         "hitsterDeckLabel", "hitsterBonusGuessEnabled", "hitsterYearGrace",
                         "hitsterAnchorYear", "hitsterYearMin", "hitsterYearMax",
-                        "mrWhiteStyle", "timerSeconds", "doubleDownEnabled",
+                        "mrWhiteStyle", "mrWhiteAutoRoles", "mrWhiteUndercoverCount", "mrWhiteMrWhiteCount",
+                        "mrWhiteLastChanceEnabled", "mrWhiteProtectFirstSpeaker", "mrWhiteTieRule",
+                        "timerSeconds", "doubleDownEnabled",
                         "songsPerPlayer", "hideTitleUntilReveal", "players", "currentRound",
-                        "scores", "doubleDownChips", "timelines", "roundStartedAt", "mrWhite"
+                        "scores", "doubleDownChips", "timelines", "roundStartedAt", "mrWhite",
+                        "showdown", "twist", "bingo"
                     ):
                         if key in body:
                             room[key] = body[key]
                     if body.get("clearVotes"):
                         room["votes"] = {}
+                        room["mrWhiteGuessSubmission"] = None
                     if body.get("clearSubmissions"):
                         room["submissions"] = []
+                    if body.get("clearActions"):
+                        room["actions"] = []
                     self.send_json(200, room)
                     return
 
@@ -387,28 +548,51 @@ def build_player_view(room, player_id):
             my_slips.append(s)
 
     game_variant = room.get("gameVariant", "guilty_pot")
-    mr_white_style = room.get("mrWhiteStyle", "song_pair")
+    mr_white_style = room.get("mrWhiteStyle", "classic")
     mr_white_data = room.get("mrWhite") or {}
-    is_mr_white = game_variant == "mr_white" and mr_white_data.get("mrWhiteId") == player_id
+    roles_map = mr_white_data.get("roles") or {}
+    my_role = roles_map.get(player_id)
+    if not my_role and game_variant == "mr_white":
+        my_role = "mr_white" if mr_white_data.get("mrWhiteId") == player_id else "civilian"
 
-    # Secret song card for Mr. White song_pair / blank_song modes
+    is_mr_white_role = game_variant == "mr_white" and my_role == "mr_white"
+    is_classic_mrw = game_variant == "mr_white" and mr_white_style != "theme_bring"
+    eliminated_list = mr_white_data.get("eliminated") or []
+    my_eliminated_entry = next((e for e in eliminated_list if e.get("playerId") == player_id), None)
+    my_mrw_eliminated = my_eliminated_entry is not None
+    match_over = bool(mr_white_data.get("matchOver"))
+
+    # Secret song card for Mr. White classic 3-group mode (Civilians & Undercovers never see a role badge!)
     secret_song = None
     show_impostor_badge = False
     if game_variant == "mr_white":
-        if mr_white_style == "song_pair":
-            secret_song = mr_white_data.get("impostorSong") if is_mr_white else mr_white_data.get("civilianSong")
-            show_impostor_badge = False  # Don't spoil who has the twin song!
-        elif mr_white_style == "blank_song":
-            secret_song = None if is_mr_white else mr_white_data.get("civilianSong")
-            show_impostor_badge = is_mr_white
+        if is_classic_mrw:
+            if my_role == "mr_white":
+                secret_song = None
+                show_impostor_badge = True
+            elif my_role == "undercover":
+                secret_song = mr_white_data.get("undercoverSong") or mr_white_data.get("impostorSong")
+                show_impostor_badge = False
+            else:
+                secret_song = mr_white_data.get("civilianSong")
+                show_impostor_badge = False
         elif mr_white_style == "theme_bring":
-            show_impostor_badge = is_mr_white
+            show_impostor_badge = is_mr_white_role
+
+    alive_ids = mr_white_data.get("aliveIds") or [p.get("id") for p in room.get("players", [])]
+    alive_set = set(alive_ids)
+    remaining_undercovers = sum(1 for pid in alive_ids if roles_map.get(pid) == "undercover")
+    remaining_mr_whites = sum(1 for pid in alive_ids if roles_map.get(pid) == "mr_white")
+    players_by_id = {p.get("id"): p for p in room.get("players", [])}
 
     current_round = room.get("currentRound")
     safe_round = None
     if current_round:
         revealed = bool(current_round.get("revealed"))
         blind = bool(room.get("hideTitleUntilReveal")) or (game_variant == "hitster" and room.get("hitsterSource") != "players")
+        last_elim_id = mr_white_data.get("lastEliminatedId")
+        pending_guess_id = mr_white_data.get("pendingMrWhiteGuessId")
+        show_songs = revealed and (match_over or not is_classic_mrw)
         safe_round = {
             "roundNumber": current_round.get("roundNumber"),
             "totalRounds": current_round.get("totalRounds"),
@@ -426,10 +610,33 @@ def build_player_view(room, player_id):
             "accusedName": current_round.get("accusedName") if revealed else None,
             "mrWhiteName": current_round.get("mrWhiteName") if revealed else None,
             "caughtMrWhite": current_round.get("caughtMrWhite") if revealed else False,
-            "mrWhiteTheme": mr_white_data.get("theme") if revealed else None,
-            "civilianSong": mr_white_data.get("civilianSong") if revealed else None,
-            "impostorSong": mr_white_data.get("impostorSong") if revealed else None,
+            "mrWhiteTheme": mr_white_data.get("theme") if show_songs else None,
+            "civilianSong": mr_white_data.get("civilianSong") if show_songs else None,
+            "undercoverSong": (mr_white_data.get("undercoverSong") or mr_white_data.get("impostorSong")) if show_songs else None,
+            "impostorSong": (mr_white_data.get("undercoverSong") or mr_white_data.get("impostorSong")) if show_songs else None,
             "speakingOrder": mr_white_data.get("speakingOrder", []),
+            # Classic 3-group Mr. White public state
+            "clueRound": mr_white_data.get("clueRound", 1),
+            "aliveIds": list(alive_ids),
+            "eliminated": eliminated_list,
+            "tieCandidates": mr_white_data.get("tieCandidates", []),
+            "revoteCount": mr_white_data.get("revoteCount", 0),
+            "lastVoteTally": mr_white_data.get("lastVoteTally", {}),
+            "lastEliminatedId": last_elim_id,
+            "lastEliminatedName": players_by_id.get(last_elim_id, {}).get("name") if last_elim_id else None,
+            "lastEliminatedRole": mr_white_data.get("lastEliminatedRole") if last_elim_id else None,
+            "lastEliminatedSkipped": bool(mr_white_data.get("lastEliminatedSkipped")),
+            "pendingMrWhiteGuessId": pending_guess_id,
+            "pendingMrWhiteGuessName": players_by_id.get(pending_guess_id, {}).get("name") if pending_guess_id else None,
+            "mrWhiteGuessText": mr_white_data.get("mrWhiteGuessText", ""),
+            "mrWhiteGuessAutoMatch": mr_white_data.get("mrWhiteGuessAutoMatch"),
+            "remainingUndercovers": remaining_undercovers,
+            "remainingMrWhites": remaining_mr_whites,
+            "matchOver": match_over,
+            "winnerTeam": mr_white_data.get("winnerTeam") if match_over else None,
+            "winnerReason": mr_white_data.get("winnerReason") if match_over else "",
+            "winnerIds": mr_white_data.get("winnerIds", []) if match_over else [],
+            "allRoles": roles_map if match_over else None,
         }
 
     raw_vote = room.get("votes", {}).get(player_id)
@@ -442,6 +649,11 @@ def build_player_view(room, player_id):
 
     timelines = room.get("timelines") or {}
     chips = room.get("doubleDownChips") or {}
+    showdown_raw = room.get("showdown") or {}
+    twist_raw = room.get("twist") or {}
+    bingo_raw = room.get("bingo") or {}
+    bingo_cards = bingo_raw.get("cards") or {}
+    bingo_marks = bingo_raw.get("marks") or {}
 
     return {
         "code": room.get("code"),
@@ -457,6 +669,7 @@ def build_player_view(room, player_id):
         "hitsterYearMin": int(room.get("hitsterYearMin", 1960) or 1960),
         "hitsterYearMax": int(room.get("hitsterYearMax", 2026) or 2026),
         "mrWhiteStyle": mr_white_style,
+        "mrWhiteLastChanceEnabled": bool(room.get("mrWhiteLastChanceEnabled", True)),
         "timerSeconds": room.get("timerSeconds", 0),
         "doubleDownEnabled": bool(room.get("doubleDownEnabled", False)),
         "roundStartedAt": room.get("roundStartedAt"),
@@ -468,12 +681,32 @@ def build_player_view(room, player_id):
         "myTimeline": timelines.get(player_id) or [{"id": f"anchor_{int(room.get('hitsterAnchorYear', 2000) or 2000)}", "title": f"{int(room.get('hitsterAnchorYear', 2000) or 2000)} Anchor", "artist": "Starter card", "year": int(room.get("hitsterAnchorYear", 2000) or 2000), "isAnchor": True}],
         "myChips": chips.get(player_id, 2),
         "isMrWhite": show_impostor_badge,
+        "myMrWhiteEliminated": my_mrw_eliminated,
+        "myMrWhiteRole": my_role if (my_mrw_eliminated or match_over or is_mr_white_role) else None,
         "secretSong": secret_song,
-        "secretTheme": None if is_mr_white else mr_white_data.get("theme"),
+        "secretTheme": None if is_mr_white_role else mr_white_data.get("theme"),
+        "showdown": showdown_raw if game_variant == "prompt_showdown" else None,
+        "twist": twist_raw if game_variant == "audio_twist" else None,
+        "bingo": {
+            "gridSize": bingo_raw.get("gridSize", 4),
+            "cardType": bingo_raw.get("cardType", "songs"),
+            "winPattern": bingo_raw.get("winPattern", "line"),
+            "blindMode": bool(bingo_raw.get("blindMode", True)),
+            "callIndex": bingo_raw.get("callIndex", 0),
+            "totalCalls": bingo_raw.get("totalCalls", 0),
+            "currentRevealed": bool(bingo_raw.get("currentRevealed", False)),
+            "currentCall": bingo_raw.get("currentCall"),
+            "winners": bingo_raw.get("winners", []),
+            "myCard": bingo_cards.get(player_id) or [],
+            "myMarks": bingo_marks.get(player_id) or [],
+            "myLastFalseSquares": (bingo_raw.get("lastFalseSquares") or {}).get(player_id) or [],
+            "myHasPattern": bool((bingo_raw.get("hasPattern") or {}).get(player_id, False)),
+            "poolLabel": bingo_raw.get("poolLabel", ""),
+        } if game_variant == "music_bingo" else None,
         "currentRound": safe_round,
         "myVote": my_vote,
         "myVoteMeta": my_vote_meta,
-        "voteCount": len(room.get("votes", {})),
+        "voteCount": len([vid for vid in room.get("votes", {}).keys() if (not is_classic_mrw or vid in alive_set)]),
         "scores": room.get("scores", {}),
         "version": room.get("version", 1),
     }
