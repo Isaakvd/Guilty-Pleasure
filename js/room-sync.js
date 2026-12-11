@@ -213,6 +213,8 @@ export class KahootRoomHost {
         guessedPlayerId: msg.guessedPlayerId || "",
         yearGuess: msg.yearGuess ?? null,
         timelineSlot: msg.timelineSlot ?? null,
+        artistGuess: String(msg.artistGuess || "").slice(0, 80),
+        titleGuess: String(msg.titleGuess || "").slice(0, 80),
         doubleDown: Boolean(msg.doubleDown),
       });
       this.broadcastState();
@@ -493,6 +495,8 @@ export class KahootRoomPlayer {
             guessedPlayerId: payload?.guessedPlayerId || "",
             yearGuess: payload?.yearGuess ?? null,
             timelineSlot: payload?.timelineSlot ?? null,
+            artistGuess: String(payload?.artistGuess || "").slice(0, 80),
+            titleGuess: String(payload?.titleGuess || "").slice(0, 80),
             doubleDown: Boolean(payload?.doubleDown),
           };
 

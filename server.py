@@ -344,6 +344,8 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                         "guessedPlayerId": guessed_id,
                         "yearGuess": body.get("yearGuess"),
                         "timelineSlot": body.get("timelineSlot"),
+                        "artistGuess": str(body.get("artistGuess") or "")[:80],
+                        "titleGuess": str(body.get("titleGuess") or "")[:80],
                         "doubleDown": bool(body.get("doubleDown")),
                     }
                     self.send_json(200, {"ok": True, "room": build_player_view(room, voter_id)})
@@ -353,6 +355,8 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                     # Host pushes authoritative game phase/round/players/scores/mode
                     for key in (
                         "phase", "gameVariant", "hitsterSource", "hitsterStyle", "hitsterAlsoGuessOwner",
+                        "hitsterDeckLabel", "hitsterBonusGuessEnabled", "hitsterYearGrace",
+                        "hitsterAnchorYear", "hitsterYearMin", "hitsterYearMax",
                         "mrWhiteStyle", "timerSeconds", "doubleDownEnabled",
                         "songsPerPlayer", "hideTitleUntilReveal", "players", "currentRound",
                         "scores", "doubleDownChips", "timelines", "roundStartedAt", "mrWhite"
@@ -404,7 +408,7 @@ def build_player_view(room, player_id):
     safe_round = None
     if current_round:
         revealed = bool(current_round.get("revealed"))
-        blind = bool(room.get("hideTitleUntilReveal")) or (game_variant == "hitster" and room.get("hitsterSource") == "random")
+        blind = bool(room.get("hideTitleUntilReveal")) or (game_variant == "hitster" and room.get("hitsterSource") != "players")
         safe_round = {
             "roundNumber": current_round.get("roundNumber"),
             "totalRounds": current_round.get("totalRounds"),
@@ -446,6 +450,12 @@ def build_player_view(room, player_id):
         "hitsterSource": room.get("hitsterSource", "random"),
         "hitsterStyle": room.get("hitsterStyle", "timeline"),
         "hitsterAlsoGuessOwner": bool(room.get("hitsterAlsoGuessOwner", False)),
+        "hitsterDeckLabel": room.get("hitsterDeckLabel", "All Hits"),
+        "hitsterBonusGuessEnabled": bool(room.get("hitsterBonusGuessEnabled", True)),
+        "hitsterYearGrace": int(room.get("hitsterYearGrace", 0) or 0),
+        "hitsterAnchorYear": int(room.get("hitsterAnchorYear", 2000) or 2000),
+        "hitsterYearMin": int(room.get("hitsterYearMin", 1960) or 1960),
+        "hitsterYearMax": int(room.get("hitsterYearMax", 2026) or 2026),
         "mrWhiteStyle": mr_white_style,
         "timerSeconds": room.get("timerSeconds", 0),
         "doubleDownEnabled": bool(room.get("doubleDownEnabled", False)),
@@ -455,7 +465,7 @@ def build_player_view(room, player_id):
         "players": room.get("players", []),
         "submissionCounts": counts,
         "mySlips": my_slips,
-        "myTimeline": timelines.get(player_id) or [{"id": "anchor_2000", "title": "Millennium Anchor", "artist": "Starter card", "year": 2000, "isAnchor": True}],
+        "myTimeline": timelines.get(player_id) or [{"id": f"anchor_{int(room.get('hitsterAnchorYear', 2000) or 2000)}", "title": f"{int(room.get('hitsterAnchorYear', 2000) or 2000)} Anchor", "artist": "Starter card", "year": int(room.get("hitsterAnchorYear", 2000) or 2000), "isAnchor": True}],
         "myChips": chips.get(player_id, 2),
         "isMrWhite": show_impostor_badge,
         "secretSong": secret_song,

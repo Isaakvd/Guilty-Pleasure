@@ -428,14 +428,207 @@ export async function pauseOnSpotifyDevice(deviceId = "") {
 }
 
 export async function getUserSpotifyPlaylists() {
-  const data = await spotifyFetch("/me/playlists?limit=30");
+  const data = await spotifyFetch("/me/playlists?limit=50");
   return (data?.items || []).map((pl) => ({
     id: pl.id,
     name: pl.name,
     url: pl.external_urls?.spotify || `https://open.spotify.com/playlist/${pl.id}`,
+    artwork: pl.images?.[0]?.url || "",
     trackCount: pl.tracks?.total ?? pl.items?.total ?? 0,
     ownerId: pl.owner?.id || "",
   }));
+}
+
+export function parseSpotifyPlaylistLink(raw) {
+  const str = String(raw || "").trim();
+  const uriMatch = str.match(/spotify:playlist:([A-Za-z0-9]{16,32})/);
+  if (uriMatch) return uriMatch[1];
+
+  const urlMatch = str.match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:user\/[^/]+\/)?playlist\/([A-Za-z0-9]{16,32})/);
+  if (urlMatch) return urlMatch[1];
+
+  return null;
+}
+
+export async function getSpotifyPlaylistMeta(playlistId) {
+  const data = await spotifyFetch(`/playlists/${encodeURIComponent(playlistId)}`);
+  return {
+    id: data.id || playlistId,
+    name: data.name || "Spotify Playlist",
+    url: data.external_urls?.spotify || `https://open.spotify.com/playlist/${playlistId}`,
+    artwork: data.images?.[0]?.url || "",
+    trackCount: data.tracks?.total ?? data.items?.total ?? 0,
+    ownerName: data.owner?.display_name || data.owner?.id || "",
+  };
+}
+
+export async function getSpotifyPlaylistTracks(playlistId, { maxTracks = 200 } = {}) {
+  const collected = [];
+  const seenKeys = new Set();
+
+  const fetchPage = async (endpointPath) => {
+    try {
+      return await spotifyFetch(endpointPath);
+    } catch (err) {
+      if ((err.status === 404 || err.status === 405) && endpointPath.includes("/items")) {
+        return spotifyFetch(endpointPath.replace("/items", "/tracks"));
+      }
+      throw err;
+    }
+  };
+
+  let nextPath = `/playlists/${encodeURIComponent(playlistId)}/items?limit=100`;
+  let pages = 0;
+
+  while (nextPath && collected.length < maxTracks && pages < 5) {
+    pages += 1;
+    const data = await fetchPage(nextPath);
+    const rows = data?.items || [];
+
+    for (const row of rows) {
+      const t = row?.track || row?.item || null;
+      if (!t || t.is_local || (t.type && t.type !== "track")) continue;
+      const title = String(t.name || "").trim();
+      const artist = (t.artists || []).map((a) => a.name).filter(Boolean).join(", ");
+      if (!title || !artist) continue;
+
+      const dedupeKey = t.id || `${title.toLowerCase()}::${artist.toLowerCase()}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      collected.push({
+        title,
+        artist,
+        album: t.album?.name || "",
+        albumType: t.album?.album_type || "",
+        artwork: t.album?.images?.[1]?.url || t.album?.images?.[0]?.url || "",
+        releaseYear: parseReleaseYear(t.album?.release_date),
+        spotifyId: t.id || "",
+        spotifyUri: t.uri || (t.id ? `spotify:track:${t.id}` : ""),
+        spotifyUrl: t.external_urls?.spotify || (t.id ? `https://open.spotify.com/track/${t.id}` : ""),
+        previewUrl: t.preview_url || "",
+        durationMs: t.duration_ms || 0,
+        source: "spotify-playlist",
+      });
+
+      if (collected.length >= maxTracks) break;
+    }
+
+    if (data?.next && collected.length < maxTracks) {
+      try {
+        const u = new URL(data.next);
+        nextPath = `${u.pathname.replace(/^\/v1/, "")}${u.search}`;
+      } catch {
+        nextPath = "";
+      }
+    } else {
+      nextPath = "";
+    }
+  }
+
+  return collected;
+}
+
+const REISSUE_PATTERN =
+  /\b(remaster(?:ed)?|greatest\s+hits|best\s+of|anthology|collection|essential|anniversary|deluxe|compilation|ultimate|definitive|platinum|gold\b|reissue|super\s+hits|top\s+\d+|hits\s+of|classics|very\s+best|complete|now\s+that'?s\s+what|soundtrack|singles|box\s+set|expanded)\b/i;
+
+export function stripRemasterSuffix(title) {
+  return String(title || "")
+    .replace(/\s*[-–—]\s*(?:(?:\d{4}\s+)?remaster(?:ed)?|radio\s+edit|single\s+version|album\s+version|live.*|mono|stereo|bonus\s+track|deluxe.*|anniversary.*)$/i, "")
+    .replace(/\s*\((?:[^)]*(?:remaster|version|edit|deluxe|anniversary|live|mono|stereo|feat\.?|ft\.?)[^)]*)\)/gi, "")
+    .replace(/\s*\[(?:[^\]]*(?:remaster|version|edit|deluxe|anniversary)[^\]]*)\]/gi, "")
+    .trim();
+}
+
+export function isLikelyReissueTrack(track) {
+  if (!track) return false;
+  if (track.albumType === "compilation") return true;
+  if (REISSUE_PATTERN.test(track.album || "")) return true;
+  if (REISSUE_PATTERN.test(track.title || "")) return true;
+  return false;
+}
+
+function normalizeMatchText(s) {
+  return String(s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export async function resolveOriginalReleaseYear(track, { useSpotify = false } = {}) {
+  if (!track) return track;
+  const needsLookup = !track.releaseYear || isLikelyReissueTrack(track);
+  if (!needsLookup) return track;
+
+  const cleanTitle = stripRemasterSuffix(track.title) || track.title;
+  const primaryArtist = String(track.artist || "").split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0].trim() || track.artist;
+  const query = `${cleanTitle} ${primaryArtist}`.trim();
+  if (!query) return track;
+
+  const normTitle = normalizeMatchText(cleanTitle);
+  const normArtist = normalizeMatchText(primaryArtist);
+
+  let candidates = [];
+  try {
+    candidates = await searchFallbackCatalog(query);
+  } catch {
+    candidates = [];
+  }
+
+  if (useSpotify && candidates.length === 0) {
+    try {
+      candidates = await searchSpotifyTracks(query);
+    } catch {
+      candidates = [];
+    }
+  }
+
+  let earliestYear = track.releaseYear || null;
+  for (const c of candidates) {
+    if (!Number.isInteger(c.releaseYear) || c.releaseYear < 1950 || c.releaseYear > 2026) continue;
+    const cTitle = normalizeMatchText(stripRemasterSuffix(c.title));
+    const cArtist = normalizeMatchText(c.artist);
+    const titleMatches = cTitle === normTitle || cTitle.includes(normTitle) || normTitle.includes(cTitle);
+    const artistMatches = !normArtist || cArtist.includes(normArtist) || normArtist.includes(cArtist);
+    if (!titleMatches || !artistMatches) continue;
+    if (earliestYear === null || c.releaseYear < earliestYear) {
+      earliestYear = c.releaseYear;
+    }
+  }
+
+  if (earliestYear && earliestYear !== track.releaseYear) {
+    return {
+      ...track,
+      albumReleaseYear: track.releaseYear || null,
+      releaseYear: earliestYear,
+      originalYearFixed: Boolean(track.releaseYear),
+    };
+  }
+  return track;
+}
+
+export async function resolveBatchOriginalYears(tracks, { useSpotify = false, concurrency = 4 } = {}) {
+  const list = Array.isArray(tracks) ? [...tracks] : [];
+  const results = new Array(list.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < list.length) {
+      const idx = cursor++;
+      try {
+        results[idx] = await resolveOriginalReleaseYear(list[idx], { useSpotify });
+      } catch {
+        results[idx] = list[idx];
+      }
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, list.length)) }, () => worker());
+  await Promise.all(workers);
+  return results;
 }
 
 export async function resolveSlipSpotifyTrack(slip) {

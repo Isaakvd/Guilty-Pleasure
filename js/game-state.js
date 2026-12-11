@@ -6,7 +6,13 @@
  * 3) mr_white:   Music Mr. White with 2 close songs (Undercover pair), Pure Blank Mr. White, or Secret Theme bring-a-song.
  */
 
-import { MR_WHITE_SONG_PAIRS, RANDOM_HITSTER_DECK } from "./music-decks.js";
+import {
+  HITSTER_ERAS,
+  HITSTER_GENRES,
+  MR_WHITE_SONG_PAIRS,
+  RANDOM_HITSTER_DECK,
+  getEraIdForYear,
+} from "./music-decks.js";
 
 export const PLAYER_COLORS = [
   "#1ED760", // Electric Green
@@ -41,6 +47,31 @@ export const MR_WHITE_THEMES = [
 ];
 
 const STORAGE_STATE_KEY = "guilty_tracker_game_v2";
+const STORAGE_HITSTER_RECENT_KEY = "guilty_tracker_hitster_recent_v1";
+
+function loadRecentHitsterKeys() {
+  try {
+    const raw = localStorage.getItem(STORAGE_HITSTER_RECENT_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentHitsterKeys(keys) {
+  try {
+    const existing = loadRecentHitsterKeys();
+    const merged = [...keys, ...existing.filter((k) => !keys.includes(k))].slice(0, 90);
+    localStorage.setItem(STORAGE_HITSTER_RECENT_KEY, JSON.stringify(merged));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function getTrackKey(t) {
+  return `${String(t.title || "").toLowerCase().trim()}::${String(t.artist || "").toLowerCase().trim()}`;
+}
 
 export function uid(prefix = "id") {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
@@ -62,13 +93,14 @@ export function getInitials(name) {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-export function createStarterTimeline() {
+export function createStarterTimeline(anchorYear = 2000) {
+  const year = Number.isInteger(Number(anchorYear)) ? Number(anchorYear) : 2000;
   return [
     {
-      id: "anchor_2000",
-      title: "Millennium Anchor",
+      id: `anchor_${year}`,
+      title: year === 2000 ? "Millennium Anchor" : `${year} Anchor`,
       artist: "Starter timeline card",
-      year: 2000,
+      year,
       isAnchor: true,
     },
   ];
@@ -85,10 +117,22 @@ export function createInitialState() {
     sneakyBonus: true,
     hideTitleUntilReveal: false,
     // Hitster settings
-    hitsterSource: "random", // random | players
+    hitsterSource: "random", // random | playlist | players
     hitsterStyle: "timeline", // timeline | year
-    hitsterRoundCount: 10, // 8 | 10 | 15
+    hitsterRoundCount: 10, // 8 | 10 | 15 | 20
     hitsterAlsoGuessOwner: false,
+    hitsterGenres: [], // [] = all genres; e.g. ["rock", "hiphop"]
+    hitsterEras: [], // [] = all eras; e.g. ["80s", "90s"]
+    hitsterPlaylistId: "",
+    hitsterPlaylistName: "",
+    hitsterPlaylistUrl: "",
+    hitsterPlaylistTracks: [], // Loaded tracks from a Spotify playlist or custom list
+    hitsterFixReissueYears: true,
+    hitsterBonusGuessEnabled: true, // Optional Artist/Title bonus (+1 each, +1 chip for both)
+    hitsterYearGrace: 0, // 0 = exact chronological; 1 = ±1 yr grace for narrow-era decks
+    hitsterAnchorYear: 2000,
+    hitsterYearMin: 1960,
+    hitsterYearMax: 2026,
     // Shared power-ups
     timerSeconds: 0, // 0 | 15 | 25 | 40
     doubleDownEnabled: true,
@@ -177,7 +221,7 @@ export function ensurePlayerExtras(state, playerId) {
   if (state.scores[playerId] === undefined) state.scores[playerId] = 0;
   if (state.doubleDownChips[playerId] === undefined) state.doubleDownChips[playerId] = 2;
   if (!Array.isArray(state.timelines[playerId]) || state.timelines[playerId].length === 0) {
-    state.timelines[playerId] = createStarterTimeline();
+    state.timelines[playerId] = createStarterTimeline(state.hitsterAnchorYear || 2000);
   }
 }
 
@@ -259,30 +303,142 @@ export function getRequiredSlipsPerPlayer(state) {
 }
 
 export function isHitsterOnlyRound(state) {
-  return state.gameVariant === "hitster" && (state.hitsterSource === "random" || !state.hitsterAlsoGuessOwner);
+  return state.gameVariant === "hitster" && (state.hitsterSource !== "players" || !state.hitsterAlsoGuessOwner);
 }
 
 /* ==========================================================================
-   Hitster Random Deck Builder
+   Hitster Curated / Playlist Deck Builder & Era/Genre Filtering
    ========================================================================== */
 
-export function populateRandomHitsterDeck(state) {
-  const count = Math.max(4, Math.min(25, Number(state.hitsterRoundCount) || 10));
-  const picked = shuffleArray(RANDOM_HITSTER_DECK).slice(0, count);
+export function getFilteredHitsterPool(state) {
+  if (state.hitsterSource === "playlist") {
+    return Array.isArray(state.hitsterPlaylistTracks) ? state.hitsterPlaylistTracks : [];
+  }
+  const selectedGenres = Array.isArray(state.hitsterGenres) ? state.hitsterGenres : [];
+  const selectedEras = Array.isArray(state.hitsterEras) ? state.hitsterEras : [];
+
+  return RANDOM_HITSTER_DECK.filter((track) => {
+    if (selectedGenres.length > 0) {
+      const trackGenres = Array.isArray(track.genres) ? track.genres : [];
+      if (!selectedGenres.some((g) => trackGenres.includes(g))) return false;
+    }
+    if (selectedEras.length > 0) {
+      const eraId = getEraIdForYear(track.releaseYear);
+      if (!selectedEras.includes(eraId)) return false;
+    }
+    return true;
+  });
+}
+
+export function getHitsterDeckLabel(state) {
+  if (state.hitsterSource === "players") return "Player Picks";
+  if (state.hitsterSource === "playlist") {
+    return state.hitsterPlaylistName ? `Playlist: ${state.hitsterPlaylistName}` : "Custom Playlist";
+  }
+  const genreLabels = (state.hitsterGenres || [])
+    .map((id) => HITSTER_GENRES.find((g) => g.id === id)?.label)
+    .filter(Boolean);
+  const eraLabels = (state.hitsterEras || [])
+    .map((id) => HITSTER_ERAS.find((e) => e.id === id)?.label)
+    .filter(Boolean);
+
+  if (genreLabels.length === 0 && eraLabels.length === 0) return "All Hits (1960s–2020s)";
+  const parts = [];
+  if (genreLabels.length > 0) parts.push(genreLabels.join(" + "));
+  if (eraLabels.length > 0) parts.push(eraLabels.join(", "));
+  return parts.join(" · ");
+}
+
+export function computeHitsterRangeAndAnchor(tracks, selectedEras = []) {
+  const years = (tracks || [])
+    .map((t) => Number(t.releaseYear))
+    .filter((y) => Number.isInteger(y) && y >= 1900 && y <= 2035)
+    .sort((a, b) => a - b);
+
+  if (years.length > 0) {
+    const minY = years[0];
+    const maxY = years[years.length - 1];
+    const median = years[Math.floor(years.length / 2)];
+    // If wide range covering 1980-2020, keep familiar 2000 anchor; otherwise center on median!
+    const anchor = minY <= 1985 && maxY >= 2015 ? 2000 : median;
+    return {
+      minYear: Math.max(1950, minY - 2),
+      maxYear: Math.min(2026, maxY + 1),
+      anchorYear: anchor,
+    };
+  }
+
+  if (Array.isArray(selectedEras) && selectedEras.length > 0) {
+    const matched = HITSTER_ERAS.filter((e) => selectedEras.includes(e.id));
+    if (matched.length > 0) {
+      const minY = Math.min(...matched.map((e) => e.minYear));
+      const maxY = Math.max(...matched.map((e) => e.maxYear));
+      return {
+        minYear: minY,
+        maxYear: maxY,
+        anchorYear: Math.round((minY + maxY) / 2),
+      };
+    }
+  }
+
+  return { minYear: 1960, maxYear: 2026, anchorYear: 2000 };
+}
+
+export function populateHitsterDeck(state) {
+  const pool = getFilteredHitsterPool(state);
+  if (pool.length === 0) {
+    return {
+      ok: false,
+      error:
+        state.hitsterSource === "playlist"
+          ? "Load a Spotify playlist (or paste tracks) before starting."
+          : "No songs match that genre & era combination. Broaden your filter.",
+    };
+  }
+
+  const desired = Math.max(4, Math.min(25, Number(state.hitsterRoundCount) || 10));
+  const count = Math.min(desired, pool.length);
+
+  // Prefer songs not played recently so repeat game nights feel fresh
+  const recentSet = new Set(loadRecentHitsterKeys());
+  const fresh = shuffleArray(pool.filter((t) => !recentSet.has(getTrackKey(t))));
+  const repeats = shuffleArray(pool.filter((t) => recentSet.has(getTrackKey(t))));
+  const picked = [...fresh, ...repeats].slice(0, count);
+
+  if (state.hitsterSource === "random") {
+    recordRecentHitsterKeys(picked.map(getTrackKey));
+  }
+
+  const { minYear, maxYear, anchorYear } = computeHitsterRangeAndAnchor(
+    picked,
+    state.hitsterSource === "random" ? state.hitsterEras : []
+  );
+  state.hitsterYearMin = minYear;
+  state.hitsterYearMax = maxYear;
+  state.hitsterAnchorYear = anchorYear;
+
   state.slips = picked.map((t) => ({
     id: uid("hit"),
     playerId: null,
     title: t.title,
     artist: t.artist,
-    album: "",
-    artwork: "",
-    releaseYear: t.releaseYear,
+    album: t.album || "",
+    albumType: t.albumType || "",
+    artwork: t.artwork || "",
+    releaseYear: t.releaseYear || null,
+    albumReleaseYear: t.albumReleaseYear || null,
+    originalYearFixed: Boolean(t.originalYearFixed),
     spotifyId: t.spotifyId || "",
-    spotifyUri: t.spotifyId ? `spotify:track:${t.spotifyId}` : "",
-    spotifyUrl: t.spotifyId ? `https://open.spotify.com/track/${t.spotifyId}` : "",
-    previewUrl: "",
+    spotifyUri: t.spotifyUri || (t.spotifyId ? `spotify:track:${t.spotifyId}` : ""),
+    spotifyUrl: t.spotifyUrl || (t.spotifyId ? `https://open.spotify.com/track/${t.spotifyId}` : ""),
+    previewUrl: t.previewUrl || "",
   }));
   state.potOrder = state.slips.map((s) => s.id);
+  return { ok: true, count: state.slips.length };
+}
+
+export function populateRandomHitsterDeck(state) {
+  return populateHitsterDeck(state);
 }
 
 /* ==========================================================================
@@ -397,7 +553,8 @@ export function assignMrWhiteRoles(state) {
    ========================================================================== */
 
 export function startCollectionPhase(state) {
-  const minPlayers = state.gameVariant === "mr_white" ? 3 : state.gameVariant === "hitster" && state.hitsterSource === "random" ? 1 : 2;
+  const isInstantHitster = state.gameVariant === "hitster" && state.hitsterSource !== "players";
+  const minPlayers = state.gameVariant === "mr_white" ? 3 : isInstantHitster ? 1 : 2;
   if (state.players.length < minPlayers) {
     return {
       ok: false,
@@ -414,9 +571,10 @@ export function startCollectionPhase(state) {
     ensurePlayerExtras(state, p.id);
   }
 
-  // Hitster Random Hits skips song submission completely!
-  if (state.gameVariant === "hitster" && state.hitsterSource === "random") {
-    populateRandomHitsterDeck(state);
+  // Hitster Curated Decks & My Playlist skip song submission completely!
+  if (isInstantHitster) {
+    const deckRes = populateHitsterDeck(state);
+    if (!deckRes.ok) return deckRes;
     return finalizeAndShufflePot(state, { skipShuffle: true });
   }
 
@@ -450,11 +608,19 @@ export function finalizeMrWhiteCardGame(state, { preserveScores = false } = {}) 
     state.doubleDownChips = {};
     state.timelines = {};
   }
+  if (state.gameVariant === "hitster" && state.hitsterSource === "players") {
+    const { minYear, maxYear, anchorYear } = computeHitsterRangeAndAnchor(state.slips);
+    state.hitsterYearMin = minYear;
+    state.hitsterYearMax = maxYear;
+    state.hitsterAnchorYear = anchorYear;
+  }
+
+  const anchorYear = state.hitsterAnchorYear || 2000;
   for (const p of state.players) {
     if (!preserveScores) {
       state.scores[p.id] = 0;
       state.doubleDownChips[p.id] = 2;
-      state.timelines[p.id] = createStarterTimeline();
+      state.timelines[p.id] = createStarterTimeline(anchorYear);
     } else {
       ensurePlayerExtras(state, p.id);
     }
@@ -492,11 +658,19 @@ export function finalizeAndShufflePot(state, { preserveScores = false, skipShuff
     state.doubleDownChips = {};
     state.timelines = {};
   }
+  if (state.gameVariant === "hitster" && state.hitsterSource === "players") {
+    const { minYear, maxYear, anchorYear } = computeHitsterRangeAndAnchor(state.slips);
+    state.hitsterYearMin = minYear;
+    state.hitsterYearMax = maxYear;
+    state.hitsterAnchorYear = anchorYear;
+  }
+
+  const anchorYear = state.hitsterAnchorYear || 2000;
   for (const p of state.players) {
     if (!preserveScores) {
       state.scores[p.id] = 0;
       state.doubleDownChips[p.id] = 2;
-      state.timelines[p.id] = createStarterTimeline();
+      state.timelines[p.id] = createStarterTimeline(anchorYear);
     } else {
       ensurePlayerExtras(state, p.id);
     }
@@ -558,14 +732,81 @@ export function markSlipAddedToPlaylist(state, slipId) {
    Hitster Timeline & Blitz Helpers
    ========================================================================== */
 
-export function isTimelinePlacementValid(timeline, slotIndex, actualYear) {
+export function isTimelinePlacementValid(timeline, slotIndex, actualYear, graceYears = 0) {
   if (!Number.isInteger(actualYear)) return false;
   const cards = Array.isArray(timeline) ? timeline : createStarterTimeline();
   const idx = Number(slotIndex);
   if (!Number.isInteger(idx) || idx < 0 || idx > cards.length) return false;
+  const grace = Math.max(0, Number(graceYears) || 0);
   const prevYear = idx > 0 ? cards[idx - 1].year : -Infinity;
   const nextYear = idx < cards.length ? cards[idx].year : Infinity;
-  return actualYear >= prevYear && actualYear <= nextYear;
+  return actualYear >= prevYear - grace && actualYear <= nextYear + grace;
+}
+
+function normalizeGuessString(raw) {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s*\([^)]*\)/g, " ")
+    .replace(/\s*\[[^\]]*\]/g, " ")
+    .replace(/\s*[-–—]\s*(?:(?:\d{4}\s+)?remaster(?:ed)?|radio\s+edit|single\s+version|live.*)$/i, "")
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\b(the|a|an)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function levenshteinDistance(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  const curr = new Array(b.length + 1);
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+function isFuzzyMusicMatch(guessRaw, targetRaw) {
+  const guess = normalizeGuessString(guessRaw);
+  const target = normalizeGuessString(targetRaw);
+  if (!guess || guess.length < 2 || !target) return false;
+  if (guess === target) return true;
+  if (guess.length >= 4 && (target.includes(guess) || guess.includes(target))) {
+    // Ensure a short random word doesn't match a huge phrase unfairly
+    const ratio = Math.min(guess.length, target.length) / Math.max(guess.length, target.length);
+    if (ratio >= 0.45) return true;
+  }
+  const maxDist = target.length <= 5 ? 1 : target.length <= 12 ? 2 : 3;
+  return levenshteinDistance(guess, target) <= maxDist;
+}
+
+export function evaluateHitsterBonusGuess(slip, artistGuess, titleGuess) {
+  if (!slip) return { artistMatched: false, titleMatched: false, bonusPoints: 0, earnedChip: false };
+
+  // Split featured artists so guessing "Bruno Mars" or "Mark Ronson" both count for "Mark Ronson ft. Bruno Mars"
+  const artistParts = String(slip.artist || "")
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\bwith\b/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const artistTargets = [slip.artist, ...artistParts];
+
+  const artistMatched = Boolean(
+    artistGuess && artistTargets.some((t) => isFuzzyMusicMatch(artistGuess, t))
+  );
+  const titleMatched = Boolean(titleGuess && isFuzzyMusicMatch(titleGuess, slip.title));
+
+  const bonusPoints = (artistMatched ? 1 : 0) + (titleMatched ? 1 : 0);
+  const earnedChip = artistMatched && titleMatched;
+  return { artistMatched, titleMatched, bonusPoints, earnedChip };
 }
 
 export function getTimelineSlots(timeline) {
@@ -603,6 +844,8 @@ export function castVote(state, voterId, payload) {
     data.timelineSlot !== undefined && data.timelineSlot !== null && data.timelineSlot !== ""
       ? Number(data.timelineSlot)
       : null;
+  const artistGuess = String(data.artistGuess ?? "").trim().slice(0, 80);
+  const titleGuess = String(data.titleGuess ?? "").trim().slice(0, 80);
 
   const hasAnswer = Boolean(guessedId || yearGuess !== null || timelineSlot !== null);
   if (hasAnswer) {
@@ -622,6 +865,8 @@ export function castVote(state, voterId, payload) {
     guessedPlayerId: guessedId,
     yearGuess,
     timelineSlot,
+    artistGuess,
+    titleGuess,
     doubleDown: useDoubleDown,
     fastBonusEligible: Boolean(hasAnswer && fastEligible),
     submittedAt: now,
@@ -669,13 +914,18 @@ export function revealCurrentRound(state) {
     let timelinePlaced = false;
     let speedBonus = false;
     let usedDoubleDown = false;
+    let artistMatched = false;
+    let titleMatched = false;
+    let bonusDelta = 0;
+    let earnedChip = false;
 
     if (hitsterMode) {
       // Standalone Hitster scoring (Timeline OR Year Guess)
       let hitsterSuccess = false;
+      const graceYears = Number(state.hitsterYearGrace) || 0;
       if (state.hitsterStyle === "timeline" && actualYear && Number.isInteger(meta.timelineSlot)) {
-        const tl = state.timelines[voter.id] || createStarterTimeline();
-        if (isTimelinePlacementValid(tl, meta.timelineSlot, actualYear)) {
+        const tl = state.timelines[voter.id] || createStarterTimeline(state.hitsterAnchorYear || 2000);
+        if (isTimelinePlacementValid(tl, meta.timelineSlot, actualYear, graceYears)) {
           timelinePlaced = true;
           hitsterSuccess = true;
           timelineDelta = 2;
@@ -702,10 +952,22 @@ export function revealCurrentRound(state) {
       isCorrect = hitsterSuccess;
       if (hitsterSuccess) correctGuessers++;
 
+      // Optional Artist & Title bonus (like Hitster tokens!)
+      if (state.hitsterBonusGuessEnabled && (meta.artistGuess || meta.titleGuess)) {
+        const bonusRes = evaluateHitsterBonusGuess(slip, meta.artistGuess, meta.titleGuess);
+        artistMatched = bonusRes.artistMatched;
+        titleMatched = bonusRes.titleMatched;
+        bonusDelta = bonusRes.bonusPoints;
+        if (bonusRes.earnedChip && state.doubleDownEnabled) {
+          earnedChip = true;
+          state.doubleDownChips[voter.id] = (state.doubleDownChips[voter.id] ?? 0) + 1;
+        }
+      }
+
       // Apply Double Down & Fast Finger Speed Bonus to Hitster hit!
       if (state.doubleDownEnabled && meta.doubleDown && hasAnySubmission && chipsLeft > 0) {
         usedDoubleDown = true;
-        state.doubleDownChips[voter.id] = Math.max(0, chipsLeft - 1);
+        state.doubleDownChips[voter.id] = Math.max(0, (state.doubleDownChips[voter.id] ?? chipsLeft) - 1);
         if (hitsterSuccess) {
           whoDelta += 1; // Extra +1 on top of Hitster points (+3 total for Timeline/exact)
         } else {
@@ -738,7 +1000,7 @@ export function revealCurrentRound(state) {
       if (speedBonus) whoDelta += 1;
     }
 
-    const totalDelta = whoDelta + yearDelta + timelineDelta;
+    const totalDelta = whoDelta + yearDelta + timelineDelta + bonusDelta;
     pointDeltas[voter.id] += totalDelta;
 
     voteBreakdown.push({
@@ -755,6 +1017,12 @@ export function revealCurrentRound(state) {
       timelineSlot: meta.timelineSlot ?? null,
       timelinePlaced,
       timelineDelta,
+      artistGuess: meta.artistGuess || "",
+      titleGuess: meta.titleGuess || "",
+      artistMatched,
+      titleMatched,
+      bonusDelta,
+      earnedChip,
       totalDelta,
     });
   }
@@ -1011,13 +1279,54 @@ export function computeClubAwards(state) {
     });
   }
 
-  if (state.gameVariant === "hitster" && state.hitsterStyle === "timeline") {
-    const bestHistorian = [...board].sort((a, b) => b.timelineCount - a.timelineCount)[0];
-    if (bestHistorian && bestHistorian.timelineCount > 0) {
+  if (state.gameVariant === "hitster") {
+    if (state.hitsterStyle === "timeline") {
+      const bestHistorian = [...board].sort((a, b) => b.timelineCount - a.timelineCount)[0];
+      if (bestHistorian && bestHistorian.timelineCount > 0) {
+        awards.push({
+          title: "Timeline champion",
+          player: bestHistorian,
+          detail: `${bestHistorian.timelineCount} ${bestHistorian.timelineCount === 1 ? "card" : "cards"} placed`,
+        });
+      }
+    }
+
+    // Music encyclopedia (most artist/title bonus points)
+    const bonusStats = state.players
+      .map((p) => {
+        let hits = 0;
+        let maxStreak = 0;
+        let curStreak = 0;
+        for (const r of state.roundHistory) {
+          const entry = (r.voteBreakdown || []).find((v) => v.voterId === p.id);
+          if (entry) {
+            hits += entry.bonusDelta || 0;
+            if (entry.isCorrect) {
+              curStreak += 1;
+              if (curStreak > maxStreak) maxStreak = curStreak;
+            } else {
+              curStreak = 0;
+            }
+          }
+        }
+        return { player: p, hits, maxStreak };
+      });
+
+    const topEncyclopedia = [...bonusStats].sort((a, b) => b.hits - a.hits)[0];
+    if (topEncyclopedia && topEncyclopedia.hits > 0) {
       awards.push({
-        title: "Timeline champion",
-        player: bestHistorian,
-        detail: `${bestHistorian.timelineCount} ${bestHistorian.timelineCount === 1 ? "card" : "cards"} placed`,
+        title: "Music encyclopedia",
+        player: topEncyclopedia.player,
+        detail: `${topEncyclopedia.hits} artist & title bonus ${topEncyclopedia.hits === 1 ? "pt" : "pts"}`,
+      });
+    }
+
+    const topStreak = [...bonusStats].sort((a, b) => b.maxStreak - a.maxStreak)[0];
+    if (topStreak && topStreak.maxStreak >= 3) {
+      awards.push({
+        title: "Hot streak",
+        player: topStreak.player,
+        detail: `${topStreak.maxStreak} rounds right in a row`,
       });
     }
   }
@@ -1085,7 +1394,10 @@ export function buildDemoForVariant(variant = "guilty_pot") {
     s.hitsterSource = "random";
     s.hitsterStyle = "timeline";
     s.hitsterRoundCount = 8;
-    populateRandomHitsterDeck(s);
+    s.hitsterGenres = [];
+    s.hitsterEras = [];
+    s.hitsterBonusGuessEnabled = true;
+    populateHitsterDeck(s);
     finalizeAndShufflePot(s, { skipShuffle: true });
     return s;
   }

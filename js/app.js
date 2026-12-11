@@ -1,3 +1,4 @@
+import { HITSTER_ERAS, HITSTER_GENRES } from "./music-decks.js";
 import {
   PLAYER_COLORS,
   addPlayer,
@@ -11,6 +12,7 @@ import {
   clearSavedGameState,
   clearVote,
   computeClubAwards,
+  computeHitsterRangeAndAnchor,
   createInitialState,
   createStarterTimeline,
   ensurePlayerExtras,
@@ -18,6 +20,8 @@ import {
   finalizeMrWhiteCardGame,
   finalizeMrWhiteScoring,
   getCurrentSlip,
+  getFilteredHitsterPool,
+  getHitsterDeckLabel,
   getInitials,
   getPlayerById,
   getRequiredSlipsPerPlayer,
@@ -28,6 +32,7 @@ import {
   loadSavedGameState,
   markSlipAddedToPlaylist,
   needsSongSubmission,
+  populateHitsterDeck,
   populateRandomHitsterDeck,
   removePlayer,
   removeSlipFromPot,
@@ -54,14 +59,19 @@ import {
   getLoopbackUrl,
   getRedirectUri,
   getSpotifyDevices,
+  getSpotifyPlaylistMeta,
+  getSpotifyPlaylistTracks,
   getSpotifyProfile,
   getUserSpotifyPlaylists,
   getValidAccessToken,
   handleSpotifyCallbackIfPresent,
   isFileProtocol,
+  isLikelyReissueTrack,
   isUsingLocalhostInsteadOfLoopback,
+  parseSpotifyPlaylistLink,
   pauseOnSpotifyDevice,
   playOnSpotifyDevice,
+  resolveBatchOriginalYears,
   resolveSlipSpotifyTrack,
   searchFallbackCatalog,
   searchTracksUnified,
@@ -137,6 +147,11 @@ const runtime = {
   searchQuery: "",
   manualEntryOpen: false,
   playlistBusy: false,
+  // Hitster playlist import & original-year resolution
+  hitsterPlaylistLoading: false,
+  hitsterPlaylistInput: "",
+  hitsterCustomTextDraft: "",
+  hitsterYearFixing: false,
   // Audio preview auto-player
   previewAudioEl: null,
   previewPlayingSlipId: null,
@@ -145,7 +160,7 @@ const runtime = {
   blitzEndBeepedFor: null,
   // Secret pass-around & phone voting drafts
   secretVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, doubleDown: false },
-  phoneVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, doubleDown: false, roundKey: "" },
+  phoneVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, artistGuess: "", titleGuess: "", doubleDown: false, roundKey: "" },
   phoneCardHidden: false,
   // Refresh / leave protection
   allowUnload: false,
@@ -599,6 +614,169 @@ async function addSlipImmediatelyToPlaylist(slip, { silent = false } = {}) {
 }
 
 /* ==========================================================================
+   Hitster Playlist Import & Reissue Year Cleanup
+   ========================================================================== */
+
+async function loadHitsterSpotifyPlaylist(playlistIdOrUrl, { knownName = "", knownUrl = "" } = {}) {
+  const raw = String(playlistIdOrUrl || "").trim();
+  const parsedId = parseSpotifyPlaylistLink(raw) || (/^[A-Za-z0-9]{16,32}$/.test(raw) ? raw : "");
+  if (!parsedId) {
+    showToast("Paste a valid Spotify playlist link (open.spotify.com/playlist/...).", "error");
+    return false;
+  }
+  if (!runtime.spotifyConnected) {
+    showToast("Connect Spotify first to import tracks from your playlists.", "error");
+    openSpotifyModal();
+    return false;
+  }
+
+  runtime.hitsterPlaylistLoading = true;
+  render();
+
+  try {
+    const [meta, tracks] = await Promise.all([
+      knownName
+        ? Promise.resolve({ id: parsedId, name: knownName, url: knownUrl || `https://open.spotify.com/playlist/${parsedId}` })
+        : getSpotifyPlaylistMeta(parsedId).catch(() => ({
+            id: parsedId,
+            name: "Spotify Playlist",
+            url: `https://open.spotify.com/playlist/${parsedId}`,
+          })),
+      getSpotifyPlaylistTracks(parsedId, { maxTracks: 200 }),
+    ]);
+
+    if (!tracks || tracks.length === 0) {
+      showToast("No playable tracks found in that playlist.", "error");
+      return false;
+    }
+
+    state.hitsterPlaylistId = meta.id || parsedId;
+    state.hitsterPlaylistName = meta.name || "Spotify Playlist";
+    state.hitsterPlaylistUrl = meta.url || `https://open.spotify.com/playlist/${parsedId}`;
+    state.hitsterPlaylistTracks = tracks;
+
+    const range = computeHitsterRangeAndAnchor(tracks);
+    state.hitsterYearMin = range.minYear;
+    state.hitsterYearMax = range.maxYear;
+    state.hitsterAnchorYear = range.anchorYear;
+
+    saveGameState(state);
+    showToast(`Loaded "${state.hitsterPlaylistName}" (${tracks.length} tracks)!`, "success");
+    return true;
+  } catch (err) {
+    showToast(err.message || "Could not load tracks from that Spotify playlist.", "error");
+    return false;
+  } finally {
+    runtime.hitsterPlaylistLoading = false;
+    render();
+  }
+}
+
+async function loadHitsterCustomTextPlaylist(rawText) {
+  const lines = String(rawText || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 40);
+
+  if (lines.length < 4) {
+    showToast("Enter at least 4 songs (one per line, e.g. Song - Artist).", "error");
+    return false;
+  }
+
+  runtime.hitsterPlaylistLoading = true;
+  render();
+
+  try {
+    const resolved = [];
+    const seen = new Set();
+    let idx = 0;
+
+    async function worker() {
+      while (idx < lines.length) {
+        const line = lines[idx++];
+        const cleanQuery = line.replace(/^\d+[.)]\s*/, "").replace(/\s*[-–—]\s*/, " ").trim();
+        try {
+          const matches = await searchFallbackCatalog(cleanQuery);
+          if (matches.length > 0 && matches[0].releaseYear) {
+            const best = matches[0];
+            const key = `${best.title.toLowerCase()}::${best.artist.toLowerCase()}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              resolved.push(best);
+            }
+          }
+        } catch {
+          // Skip unresolved lines
+        }
+      }
+    }
+
+    await Promise.all([worker(), worker(), worker(), worker()]);
+
+    if (resolved.length === 0) {
+      showToast("Couldn't match any tracks from that list. Try 'Title - Artist' format.", "error");
+      return false;
+    }
+
+    state.hitsterPlaylistId = "";
+    state.hitsterPlaylistName = `Custom Tracklist (${resolved.length})`;
+    state.hitsterPlaylistUrl = "";
+    state.hitsterPlaylistTracks = resolved;
+
+    const range = computeHitsterRangeAndAnchor(resolved);
+    state.hitsterYearMin = range.minYear;
+    state.hitsterYearMax = range.maxYear;
+    state.hitsterAnchorYear = range.anchorYear;
+
+    saveGameState(state);
+    showToast(`Matched ${resolved.length} of ${lines.length} songs with release years!`, "success");
+    return true;
+  } finally {
+    runtime.hitsterPlaylistLoading = false;
+    render();
+  }
+}
+
+async function prepareAndLaunchHitsterDeck() {
+  const deckRes = populateHitsterDeck(state);
+  if (!deckRes.ok) {
+    showToast(deckRes.error, "error");
+    return false;
+  }
+
+  if (state.hitsterSource === "playlist" && state.hitsterFixReissueYears) {
+    const needsFix = state.slips.some((s) => !s.releaseYear || isLikelyReissueTrack(s));
+    if (needsFix) {
+      runtime.hitsterYearFixing = true;
+      render();
+      try {
+        const fixed = await resolveBatchOriginalYears(state.slips, {
+          useSpotify: runtime.spotifyConnected,
+          concurrency: 4,
+        });
+        state.slips = fixed;
+        const range = computeHitsterRangeAndAnchor(fixed);
+        state.hitsterYearMin = range.minYear;
+        state.hitsterYearMax = range.maxYear;
+        state.hitsterAnchorYear = range.anchorYear;
+      } catch {
+        // Keep existing years if lookup fails
+      } finally {
+        runtime.hitsterYearFixing = false;
+      }
+    }
+  }
+
+  const fin = finalizeAndShufflePot(state, { skipShuffle: true });
+  if (!fin.ok) {
+    showToast(fin.error, "error");
+    return false;
+  }
+  return true;
+}
+
+/* ==========================================================================
    Topbar & Modal Listeners
    ========================================================================== */
 
@@ -1039,7 +1217,7 @@ function buildSanitizedPlayerView(playerId) {
     const myEntry = latest?.voteBreakdown?.find((v) => v.voterId === playerId) || null;
     const accused = state.mrWhite?.accusedId ? getPlayerById(state, state.mrWhite.accusedId) : null;
     const mrWhitePlayer = state.mrWhite?.mrWhiteId ? getPlayerById(state, state.mrWhite.mrWhiteId) : null;
-    const blind = state.hideTitleUntilReveal || (state.gameVariant === "hitster" && state.hitsterSource === "random");
+    const blind = state.hideTitleUntilReveal || (state.gameVariant === "hitster" && state.hitsterSource !== "players");
 
     safeRound = {
       roundNumber: isMrWhiteVariant ? state.mrWhite.roundNumber : state.roundIndex + 1,
@@ -1052,10 +1230,16 @@ function buildSanitizedPlayerView(playerId) {
       ownerId: slip?.playerId && (revealed || state.roundSubPhase === "mrwhite_listen") ? slip.playerId : null,
       ownerName: owner && (revealed || state.roundSubPhase === "mrwhite_listen") ? owner.name : null,
       releaseYear: revealed ? slip?.releaseYear || null : null,
+      albumReleaseYear: revealed ? slip?.albumReleaseYear || null : null,
+      originalYearFixed: revealed ? Boolean(slip?.originalYearFixed) : false,
       myGuessCorrect: Boolean(myEntry?.isCorrect),
       myTotalDelta: myEntry?.totalDelta ?? 0,
       myTimelinePlaced: Boolean(myEntry?.timelinePlaced),
       mySpeedBonus: Boolean(myEntry?.speedBonus),
+      myArtistMatched: Boolean(myEntry?.artistMatched),
+      myTitleMatched: Boolean(myEntry?.titleMatched),
+      myBonusDelta: myEntry?.bonusDelta ?? 0,
+      myEarnedChip: Boolean(myEntry?.earnedChip),
       sneakyBonusEarned: Boolean(revealed && slip?.playerId === playerId && latest?.sneakyAwarded),
       title: slip ? (revealed || !blind ? slip.title : "Mystery track") : "",
       artist: slip ? (revealed || !blind ? slip.artist : "Listen closely") : "",
@@ -1077,6 +1261,12 @@ function buildSanitizedPlayerView(playerId) {
     hitsterSource: state.hitsterSource,
     hitsterStyle: state.hitsterStyle,
     hitsterAlsoGuessOwner: state.hitsterAlsoGuessOwner,
+    hitsterDeckLabel: getHitsterDeckLabel(state),
+    hitsterBonusGuessEnabled: Boolean(state.hitsterBonusGuessEnabled),
+    hitsterYearGrace: Number(state.hitsterYearGrace) || 0,
+    hitsterAnchorYear: state.hitsterAnchorYear || 2000,
+    hitsterYearMin: state.hitsterYearMin || 1960,
+    hitsterYearMax: state.hitsterYearMax || 2026,
     mrWhiteStyle: state.mrWhiteStyle,
     timerSeconds: state.timerSeconds,
     doubleDownEnabled: state.doubleDownEnabled,
@@ -1086,7 +1276,7 @@ function buildSanitizedPlayerView(playerId) {
     players: state.players,
     submissionCounts: counts,
     mySlips,
-    myTimeline: state.timelines[playerId] || createStarterTimeline(),
+    myTimeline: state.timelines[playerId] || createStarterTimeline(state.hitsterAnchorYear || 2000),
     myChips: state.doubleDownChips[playerId] ?? 2,
     isMrWhite: showImpostorBadge,
     secretSong,
@@ -1202,6 +1392,12 @@ async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = fa
     hitsterSource: state.hitsterSource,
     hitsterStyle: state.hitsterStyle,
     hitsterAlsoGuessOwner: state.hitsterAlsoGuessOwner,
+    hitsterDeckLabel: getHitsterDeckLabel(state),
+    hitsterBonusGuessEnabled: Boolean(state.hitsterBonusGuessEnabled),
+    hitsterYearGrace: Number(state.hitsterYearGrace) || 0,
+    hitsterAnchorYear: state.hitsterAnchorYear || 2000,
+    hitsterYearMin: state.hitsterYearMin || 1960,
+    hitsterYearMax: state.hitsterYearMax || 2026,
     mrWhiteStyle: state.mrWhiteStyle,
     timerSeconds: state.timerSeconds,
     doubleDownEnabled: state.doubleDownEnabled,
@@ -1285,6 +1481,8 @@ function startLocalHostMirrorPolling() {
           prev.guessedPlayerId !== payload.guessedPlayerId ||
           prev.yearGuess !== payload.yearGuess ||
           prev.timelineSlot !== payload.timelineSlot ||
+          (prev.artistGuess || "") !== (payload.artistGuess || "") ||
+          (prev.titleGuess || "") !== (payload.titleGuess || "") ||
           Boolean(prev.doubleDown) !== Boolean(payload.doubleDown)
         ) {
           castVote(state, vid, payload);
@@ -1447,7 +1645,7 @@ function renderLobby() {
               </svg>
             </span>
             <h2>Hitster Timeline</h2>
-            <p class="small-note">Build a chronological timeline of hits from 1969 to today. Play instantly with Random Hits or use songs submitted by your club.</p>
+            <p class="small-note">Build a chronological timeline of hits by era &amp; genre (Rock, Hip-Hop, Pop, Dance, Dutch), import your own Spotify playlist, or use club picks.</p>
             <span class="mode-card-cta">Configure Hitster →</span>
           </button>
 
@@ -1487,8 +1685,16 @@ function renderLobby() {
 function renderDedicatedModeSetup() {
   const variant = state.gameVariant;
   const isLiveLobby = state.mode === "room";
-  const minPlayers = variant === "mr_white" ? 3 : variant === "hitster" && state.hitsterSource === "random" ? 1 : 2;
-  const canStart = isLiveLobby || state.players.length >= minPlayers;
+  const isInstantHitster = variant === "hitster" && state.hitsterSource !== "players";
+  const hitsterPool = variant === "hitster" ? getFilteredHitsterPool(state) : [];
+  const hitsterDeckReady = variant !== "hitster" || state.hitsterSource === "players" || hitsterPool.length >= 4;
+  const minPlayers = variant === "mr_white" ? 3 : isInstantHitster ? 1 : 2;
+  const canStart = (isLiveLobby || state.players.length >= minPlayers) && hitsterDeckReady && !runtime.hitsterPlaylistLoading && !runtime.hitsterYearFixing;
+
+  const hitsterPreviewRange =
+    variant === "hitster" && state.hitsterSource !== "players"
+      ? computeHitsterRangeAndAnchor(hitsterPool, state.hitsterSource === "random" ? state.hitsterEras : [])
+      : null;
 
   const titles = {
     guilty_pot: {
@@ -1501,10 +1707,17 @@ function renderDedicatedModeSetup() {
       h1: "Hitster Timeline",
       sub:
         state.hitsterSource === "random"
-          ? "Instant play using our built-in deck of iconic hits from 1969 to 2024. Place each song in chronological order."
-          : "Players drop their own songs into the pot, then race to place every song on their timeline.",
+          ? "Pick your favorite decades & genres (Rock, Hip-Hop, Pop, Dance, Dutch) and race to build a chronological timeline."
+          : state.hitsterSource === "playlist"
+            ? "Play Hitster with any of your own Spotify playlists or a custom song list — with automatic original-year cleanup for remasters."
+            : "Players drop their own songs into the pot, then race to place every song on their timeline.",
       demoLabel: "Try instant Hitster Timeline demo",
-      startPass: state.hitsterSource === "random" ? "Start Random Hitster now" : "Start collecting songs",
+      startPass:
+        state.hitsterSource === "random"
+          ? "Start Hitster now"
+          : state.hitsterSource === "playlist"
+            ? "Start Playlist Hitster"
+            : "Start collecting songs",
     },
     mr_white: {
       h1: "Music Mr. White",
@@ -1537,18 +1750,135 @@ function renderDedicatedModeSetup() {
       </div>
     `;
   } else if (variant === "hitster") {
-    modeOptionsHtml = `
-      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px;">
-        <div class="field">
-          <label>Music source</label>
-          <div class="segmented" role="radiogroup" aria-label="Hitster music source">
-            <input type="radio" name="hitsterSource" id="hsrc-random" value="random" ${state.hitsterSource === "random" ? "checked" : ""} />
-            <label for="hsrc-random">Random Hits</label>
-            <input type="radio" name="hitsterSource" id="hsrc-players" value="players" ${state.hitsterSource === "players" ? "checked" : ""} />
-            <label for="hsrc-players">Player Picks</label>
+    const selectedEras = Array.isArray(state.hitsterEras) ? state.hitsterEras : [];
+    const selectedGenres = Array.isArray(state.hitsterGenres) ? state.hitsterGenres : [];
+    const reissueCount =
+      state.hitsterSource === "playlist"
+        ? hitsterPool.filter((t) => !t.releaseYear || isLikelyReissueTrack(t)).length
+        : 0;
+
+    let hitsterSourceConfigHtml = "";
+    if (state.hitsterSource === "random") {
+      hitsterSourceConfigHtml = `
+        <div class="hitster-filter-box">
+          <div class="field">
+            <label>Time periods / Decades</label>
+            <div class="chip-grid" role="group" aria-label="Time periods">
+              <button type="button" class="filter-chip ${selectedEras.length === 0 ? "is-active" : ""}" data-hitster-era="all">All eras</button>
+              ${HITSTER_ERAS.map(
+                (era) => `
+                <button type="button" class="filter-chip ${selectedEras.includes(era.id) ? "is-active" : ""}" data-hitster-era="${esc(era.id)}">${esc(era.label)}</button>`
+              ).join("")}
+            </div>
+          </div>
+
+          <div class="field" style="margin-top: 14px;">
+            <label>Genres</label>
+            <div class="chip-grid" role="group" aria-label="Music genres">
+              <button type="button" class="filter-chip ${selectedGenres.length === 0 ? "is-active" : ""}" data-hitster-genre="all">All genres</button>
+              ${HITSTER_GENRES.map(
+                (genre) => `
+                <button type="button" class="filter-chip ${selectedGenres.includes(genre.id) ? "is-active" : ""}" data-hitster-genre="${esc(genre.id)}">${esc(genre.label)}</button>`
+              ).join("")}
+            </div>
+          </div>
+
+          <div class="deck-status-bar ${hitsterPool.length < 4 ? "is-warn" : ""}">
+            <span>
+              <strong>${hitsterPool.length}</strong> matching ${hitsterPool.length === 1 ? "song" : "songs"}
+              ${hitsterPool.length >= 4 && hitsterPreviewRange ? ` · ${esc(getHitsterDeckLabel(state))} · Anchor ${hitsterPreviewRange.anchorYear}` : " — pick at least 4 songs to play"}
+            </span>
+            ${
+              selectedEras.length > 0 || selectedGenres.length > 0
+                ? `<button type="button" class="text-btn" id="btn-reset-hitster-filters" style="padding: 2px 8px;">Reset</button>`
+                : ""
+            }
           </div>
         </div>
+      `;
+    } else if (state.hitsterSource === "playlist") {
+      const playlistOptionsHtml = runtime.spotifyPlaylists
+        .map(
+          (pl) =>
+            `<option value="${esc(pl.id)}" ${pl.id === state.hitsterPlaylistId ? "selected" : ""}>${esc(pl.name)}${pl.trackCount ? ` (${pl.trackCount})` : ""}</option>`
+        )
+        .join("");
 
+      hitsterSourceConfigHtml = `
+        <div class="hitster-filter-box">
+          ${
+            runtime.spotifyConnected
+              ? `
+            <div class="field">
+              <label for="hitster-spotify-playlist-select">Pick one of your Spotify playlists</label>
+              <div class="input-row">
+                <select class="select-input" id="hitster-spotify-playlist-select" ${runtime.hitsterPlaylistLoading ? "disabled" : ""}>
+                  <option value="">Choose a playlist from your library...</option>
+                  ${playlistOptionsHtml}
+                </select>
+                <button type="button" class="btn-secondary" id="btn-refresh-hitster-playlists" ${runtime.hitsterPlaylistLoading ? "disabled" : ""}>Refresh</button>
+              </div>
+              ${runtime.spotifyPlaylistsError ? `<p class="small-note" style="color: var(--coral);">${esc(runtime.spotifyPlaylistsError)}</p>` : ""}
+            </div>
+
+            <div class="field" style="margin-top: 12px;">
+              <label for="hitster-playlist-url">Or paste any Spotify playlist link</label>
+              <form class="input-row" id="hitster-playlist-url-form">
+                <input type="text" id="hitster-playlist-url" class="text-input" placeholder="https://open.spotify.com/playlist/..." value="${esc(runtime.hitsterPlaylistInput)}" autocomplete="off" />
+                <button type="submit" class="btn-secondary" ${runtime.hitsterPlaylistLoading ? "disabled" : ""}>${runtime.hitsterPlaylistLoading ? "Loading..." : "Load"}</button>
+              </form>
+            </div>`
+              : `
+            <div class="notice-banner" style="margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+              <span>Connect Spotify to pick directly from your own playlists or load any Spotify playlist link.</span>
+              <button type="button" class="btn-primary" id="btn-hitster-connect-spotify" style="min-height: 38px; padding: 0 16px;">Connect Spotify</button>
+            </div>`
+          }
+
+          ${
+            hitsterPool.length > 0
+              ? `
+            <div class="deck-status-bar is-loaded">
+              <div>
+                <strong>${esc(state.hitsterPlaylistName || "Loaded playlist")}</strong>
+                <div class="small-note">
+                  ${hitsterPool.length} playable tracks${hitsterPreviewRange ? ` · ${hitsterPreviewRange.minYear}–${hitsterPreviewRange.maxYear} · Starter anchor ${hitsterPreviewRange.anchorYear}` : ""}${reissueCount > 0 && state.hitsterFixReissueYears ? ` · ${reissueCount} remaster${reissueCount === 1 ? "" : "s"} auto-checked on start` : ""}
+                </div>
+              </div>
+              <button type="button" class="btn-danger-link" id="btn-clear-hitster-playlist">Clear</button>
+            </div>`
+              : `<p class="small-note" style="margin-top: 10px;">${runtime.hitsterPlaylistLoading ? "Fetching playlist tracks..." : "No playlist loaded yet (at least 4 tracks needed)."}</p>`
+          }
+
+          <details style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);">
+            <summary class="small-note" style="cursor: pointer; font-weight: 600; color: var(--text);">Or paste a custom song list (works without Spotify)</summary>
+            <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 10px;">
+              <textarea id="hitster-custom-tracklist" class="text-input" rows="4" style="padding: 10px 14px; min-height: 96px; resize: vertical;" placeholder="One song per line, e.g.&#10;Bohemian Rhapsody - Queen&#10;Lose Yourself - Eminem&#10;Smells Like Teen Spirit - Nirvana&#10;Blinding Lights - The Weeknd">${esc(runtime.hitsterCustomTextDraft)}</textarea>
+              <button type="button" class="btn-secondary" id="btn-load-custom-tracklist" ${runtime.hitsterPlaylistLoading ? "disabled" : ""}>
+                ${runtime.hitsterPlaylistLoading ? "Matching songs & years..." : "Build deck from pasted songs"}
+              </button>
+            </div>
+          </details>
+        </div>
+      `;
+    }
+
+    modeOptionsHtml = `
+      <div class="field">
+        <label>Music source</label>
+        <div class="segmented" role="radiogroup" aria-label="Hitster music source">
+          <input type="radio" name="hitsterSource" id="hsrc-random" value="random" ${state.hitsterSource === "random" ? "checked" : ""} />
+          <label for="hsrc-random">Curated Decks</label>
+          <input type="radio" name="hitsterSource" id="hsrc-playlist" value="playlist" ${state.hitsterSource === "playlist" ? "checked" : ""} />
+          <label for="hsrc-playlist">My Playlist</label>
+          <input type="radio" name="hitsterSource" id="hsrc-players" value="players" ${state.hitsterSource === "players" ? "checked" : ""} />
+          <label for="hsrc-players">Player Picks</label>
+        </div>
+      </div>
+
+      ${hitsterSourceConfigHtml}
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin-top: 16px;">
         <div class="field">
           <label>Hitster challenge</label>
           <div class="segmented" role="radiogroup" aria-label="Hitster challenge">
@@ -1558,19 +1888,17 @@ function renderDedicatedModeSetup() {
             <label for="hsty-yr">Exact Year</label>
           </div>
         </div>
-      </div>
 
-      <div style="margin-top: 16px;">
         ${
-          state.hitsterSource === "random"
+          state.hitsterSource !== "players"
             ? `<div class="field">
-                <label>Number of random songs</label>
+                <label>Number of rounds</label>
                 <div class="segmented" role="radiogroup" aria-label="Number of rounds">
-                  ${[8, 10, 15]
+                  ${[8, 10, 15, 20]
                     .map(
                       (n) => `
                     <input type="radio" name="hitsterRoundCount" id="hrc-${n}" value="${n}" ${state.hitsterRoundCount === n ? "checked" : ""} />
-                    <label for="hrc-${n}">${n} songs</label>`
+                    <label for="hrc-${n}">${n}</label>`
                     )
                     .join("")}
                 </div>
@@ -1737,6 +2065,40 @@ function renderDedicatedModeSetup() {
             }
 
             ${
+              variant === "hitster"
+                ? `<label class="switch-row">
+                    <span class="switch-copy">
+                      <span class="switch-title">Artist &amp; Song Title bonus</span>
+                      <span class="switch-desc">+1 pt for Artist, +1 pt for Title — nail both for +1 Double Down chip!</span>
+                    </span>
+                    <input type="checkbox" class="switch-input" id="toggle-hitster-bonus" ${state.hitsterBonusGuessEnabled ? "checked" : ""} />
+                  </label>
+                  ${
+                    state.hitsterStyle === "timeline"
+                      ? `<label class="switch-row">
+                          <span class="switch-copy">
+                            <span class="switch-title">Tight-era grace (±1 year)</span>
+                            <span class="switch-desc">Helpful when playing a single decade (e.g. 90s only) where cards sit close together.</span>
+                          </span>
+                          <input type="checkbox" class="switch-input" id="toggle-hitster-grace" ${state.hitsterYearGrace ? "checked" : ""} />
+                        </label>`
+                      : ""
+                  }
+                  ${
+                    state.hitsterSource === "playlist"
+                      ? `<label class="switch-row">
+                          <span class="switch-copy">
+                            <span class="switch-title">Fix remaster &amp; compilation years</span>
+                            <span class="switch-desc">Automatically looks up original release years for Greatest Hits &amp; remasters.</span>
+                          </span>
+                          <input type="checkbox" class="switch-input" id="toggle-hitster-reissue" ${state.hitsterFixReissueYears ? "checked" : ""} />
+                        </label>`
+                      : ""
+                  }`
+                : ""
+            }
+
+            ${
               variant === "hitster" && state.hitsterSource === "players"
                 ? `<label class="switch-row">
                     <span class="switch-copy">
@@ -1752,22 +2114,40 @@ function renderDedicatedModeSetup() {
       </div>
 
       <aside class="surface-panel pot-stage">
-        ${renderPotVisualHtml(variant === "hitster" && state.hitsterSource === "random" ? state.hitsterRoundCount : Math.max(4, state.players.length * 2))}
+        ${renderPotVisualHtml(isInstantHitster ? Math.min(state.hitsterRoundCount, Math.max(1, hitsterPool.length)) : Math.max(4, state.players.length * 2))}
         <div>
           <div class="pot-count-readout">
-            ${isLiveLobby ? "Ready to open Live Lobby" : `${state.players.length} ${state.players.length === 1 ? "player" : "players"} ready`}
+            ${
+              variant === "hitster" && !hitsterDeckReady
+                ? state.hitsterSource === "playlist"
+                  ? "Load a playlist to start"
+                  : "Pick a broader filter"
+                : isLiveLobby
+                  ? "Ready to open Live Lobby"
+                  : `${state.players.length} ${state.players.length === 1 ? "player" : "players"} ready`
+            }
           </div>
           <p class="small-note" style="margin-top: 6px;">
             ${
-              isLiveLobby
-                ? "Creates a 6-digit Kahoot Game PIN & QR code. One host controls the music on this screen."
-                : "All players share this single screen while one host controls the music."
+              variant === "hitster" && state.hitsterSource !== "players" && hitsterDeckReady
+                ? `${esc(getHitsterDeckLabel(state))} · ${Math.min(state.hitsterRoundCount, hitsterPool.length)} rounds`
+                : isLiveLobby
+                  ? "Creates a 6-digit Kahoot Game PIN & QR code. One host controls the music on this screen."
+                  : "All players share this single screen while one host controls the music."
             }
           </p>
         </div>
 
         <button type="button" class="btn-primary btn-block" id="btn-launch-mode" ${canStart && !runtime.roomOpening ? "" : "disabled"}>
-          ${runtime.roomOpening ? "Opening Live Lobby..." : isLiveLobby ? "Open Live Lobby & get PIN" : titles.startPass}
+          ${
+            runtime.hitsterYearFixing
+              ? "Checking original release years..."
+              : runtime.roomOpening
+                ? "Opening Live Lobby..."
+                : isLiveLobby
+                  ? "Open Live Lobby & get PIN"
+                  : titles.startPass
+          }
         </button>
 
         <button type="button" class="text-btn" id="btn-load-mode-demo">
@@ -1886,9 +2266,121 @@ function renderDedicatedModeSetup() {
     persistAndRender();
   });
 
+  document.getElementById("toggle-hitster-bonus")?.addEventListener("change", (e) => {
+    state.hitsterBonusGuessEnabled = e.target.checked;
+    persistAndRender();
+  });
+
+  document.getElementById("toggle-hitster-grace")?.addEventListener("change", (e) => {
+    state.hitsterYearGrace = e.target.checked ? 1 : 0;
+    persistAndRender();
+  });
+
+  document.getElementById("toggle-hitster-reissue")?.addEventListener("change", (e) => {
+    state.hitsterFixReissueYears = e.target.checked;
+    persistAndRender();
+  });
+
+  // Hitster Era & Genre filter chips
+  dom.main.querySelectorAll("[data-hitster-era]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.hitsterEra;
+      if (val === "all") {
+        state.hitsterEras = [];
+      } else {
+        const cur = Array.isArray(state.hitsterEras) ? [...state.hitsterEras] : [];
+        const idx = cur.indexOf(val);
+        if (idx >= 0) cur.splice(idx, 1);
+        else cur.push(val);
+        state.hitsterEras = cur;
+      }
+      persistAndRender();
+    });
+  });
+
+  dom.main.querySelectorAll("[data-hitster-genre]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.hitsterGenre;
+      if (val === "all") {
+        state.hitsterGenres = [];
+      } else {
+        const cur = Array.isArray(state.hitsterGenres) ? [...state.hitsterGenres] : [];
+        const idx = cur.indexOf(val);
+        if (idx >= 0) cur.splice(idx, 1);
+        else cur.push(val);
+        state.hitsterGenres = cur;
+      }
+      persistAndRender();
+    });
+  });
+
+  document.getElementById("btn-reset-hitster-filters")?.addEventListener("click", () => {
+    state.hitsterEras = [];
+    state.hitsterGenres = [];
+    persistAndRender();
+  });
+
+  // Hitster My Playlist listeners
+  document.getElementById("btn-hitster-connect-spotify")?.addEventListener("click", openSpotifyModal);
+
+  document.getElementById("btn-refresh-hitster-playlists")?.addEventListener("click", async () => {
+    await refreshSpotifyPlaylists();
+    render();
+    showToast(`Found ${runtime.spotifyPlaylists.length} Spotify playlist(s).`);
+  });
+
+  document.getElementById("hitster-spotify-playlist-select")?.addEventListener("change", async (e) => {
+    const id = e.target.value;
+    if (!id) return;
+    const pl = runtime.spotifyPlaylists.find((p) => p.id === id);
+    await loadHitsterSpotifyPlaylist(id, { knownName: pl?.name || "", knownUrl: pl?.url || "" });
+  });
+
+  document.getElementById("hitster-playlist-url")?.addEventListener("input", (e) => {
+    runtime.hitsterPlaylistInput = e.target.value;
+  });
+
+  document.getElementById("hitster-playlist-url-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const url = document.getElementById("hitster-playlist-url")?.value.trim() || "";
+    runtime.hitsterPlaylistInput = url;
+    await loadHitsterSpotifyPlaylist(url);
+  });
+
+  document.getElementById("btn-clear-hitster-playlist")?.addEventListener("click", () => {
+    state.hitsterPlaylistId = "";
+    state.hitsterPlaylistName = "";
+    state.hitsterPlaylistUrl = "";
+    state.hitsterPlaylistTracks = [];
+    runtime.hitsterPlaylistInput = "";
+    persistAndRender();
+  });
+
+  document.getElementById("hitster-custom-tracklist")?.addEventListener("input", (e) => {
+    runtime.hitsterCustomTextDraft = e.target.value;
+  });
+
+  document.getElementById("btn-load-custom-tracklist")?.addEventListener("click", async () => {
+    const text = document.getElementById("hitster-custom-tracklist")?.value || runtime.hitsterCustomTextDraft;
+    runtime.hitsterCustomTextDraft = text;
+    await loadHitsterCustomTextPlaylist(text);
+  });
+
   document.getElementById("btn-launch-mode").addEventListener("click", async () => {
     if (isLiveLobby) {
       await openKahootHostRoom();
+      return;
+    }
+    if (isInstantHitster) {
+      if (state.players.length < 1) {
+        showToast("Add at least 1 player to start Hitster.", "error");
+        return;
+      }
+      for (const p of state.players) ensurePlayerExtras(state, p.id);
+      const ok = await prepareAndLaunchHitsterDeck();
+      if (!ok) return;
+      playPaperDraw();
+      persistAndRender();
       return;
     }
     const res = startCollectionPhase(state);
@@ -2165,29 +2657,39 @@ function renderCollectRoomHost() {
   const qrSvg = renderQRSvg(joinUrl, { ariaLabel: `Join Guilty Tracker PIN ${pinFormatted}` });
   const submitSongs = needsSongSubmission(state);
   const required = getRequiredSlipsPerPlayer(state);
-  const minPlayers = state.gameVariant === "mr_white" ? 3 : state.gameVariant === "hitster" && state.hitsterSource === "random" ? 1 : 2;
-  const canLaunch = state.players.length >= minPlayers && (!submitSongs || state.slips.length > 0);
+  const isInstantHitster = state.gameVariant === "hitster" && state.hitsterSource !== "players";
+  const minPlayers = state.gameVariant === "mr_white" ? 3 : isInstantHitster ? 1 : 2;
+  const hitsterPoolCount = isInstantHitster ? getFilteredHitsterPool(state).length : 0;
+  const hitsterDeckCount = isInstantHitster ? Math.min(state.hitsterRoundCount, hitsterPoolCount) : 0;
+  const canLaunch = state.players.length >= minPlayers && (!submitSongs || state.slips.length > 0) && (!isInstantHitster || hitsterPoolCount >= 4) && !runtime.hitsterYearFixing;
 
   const headingByMode = {
     guilty_pot: "Guilty Pot Live Lobby",
-    hitster: state.hitsterSource === "random" ? "Hitster Random Hits Lobby" : "Hitster Player Picks Lobby",
+    hitster:
+      state.hitsterSource === "playlist"
+        ? "Hitster Playlist Lobby"
+        : state.hitsterSource === "random"
+          ? "Hitster Curated Deck Lobby"
+          : "Hitster Player Picks Lobby",
     mr_white: "Music Mr. White Live Lobby",
   }[state.gameVariant];
 
   const instruction = submitSongs
     ? `Players enter PIN <strong>${esc(pinFormatted)}</strong> (or scan the QR) and secretly drop ${required} ${required === 1 ? "song" : "songs"} from their phones.`
     : state.gameVariant === "hitster"
-      ? `Players enter PIN <strong>${esc(pinFormatted)}</strong> to join! No song entry needed — hit Start to spin ${state.hitsterRoundCount} random hits.`
+      ? `Players enter PIN <strong>${esc(pinFormatted)}</strong> to join! Active deck: <strong>${esc(getHitsterDeckLabel(state))}</strong> (${hitsterDeckCount} rounds).`
       : `Players enter PIN <strong>${esc(pinFormatted)}</strong> to join! Once ${minPlayers}+ players are in, hit Deal secret songs to send each player their hidden song card.`;
 
   const startBtnLabel =
-    state.gameVariant === "hitster" && state.hitsterSource === "random"
-      ? `Start Random Hitster (${state.hitsterRoundCount} songs)`
-      : state.gameVariant === "mr_white" && state.mrWhiteStyle !== "theme_bring"
-        ? "Deal secret songs to phones"
-        : state.gameVariant === "mr_white"
-          ? "Start listening round"
-          : "Seal & shuffle the pot";
+    runtime.hitsterYearFixing
+      ? "Checking original release years..."
+      : isInstantHitster
+        ? `Start Hitster (${hitsterDeckCount} songs)`
+        : state.gameVariant === "mr_white" && state.mrWhiteStyle !== "theme_bring"
+          ? "Deal secret songs to phones"
+          : state.gameVariant === "mr_white"
+            ? "Start listening round"
+            : "Seal & shuffle the pot";
 
   dom.main.innerHTML = `
     <section class="workspace-grid">
@@ -2250,10 +2752,10 @@ function renderCollectRoomHost() {
     }
   });
 
-  document.getElementById("btn-seal-room-pot")?.addEventListener("click", () => {
-    if (state.gameVariant === "hitster" && state.hitsterSource === "random") {
-      populateRandomHitsterDeck(state);
-      finalizeAndShufflePot(state, { skipShuffle: true });
+  document.getElementById("btn-seal-room-pot")?.addEventListener("click", async () => {
+    if (state.gameVariant === "hitster" && state.hitsterSource !== "players") {
+      const ok = await prepareAndLaunchHitsterDeck();
+      if (!ok) return;
       playPaperDraw();
       persistAndRender();
       return;
@@ -2301,7 +2803,7 @@ function renderPotReady() {
       }</h1>
       <p>${
         isHitster
-          ? `Every player starts with the Year 2000 anchor card. Listen closely and place each song ${state.hitsterStyle === "timeline" ? "on your timeline" : "on the right release year"}!`
+          ? `Deck: <strong>${esc(getHitsterDeckLabel(state))}</strong>. Every player starts with the <strong>${state.hitsterAnchorYear || 2000}</strong> anchor card.${state.hitsterBonusGuessEnabled ? " Name the Artist & Song Title for bonus points and extra chips!" : ""}`
           : `${state.potOrder.length} ${state.potOrder.length === 1 ? "song is" : "songs are"} ready for ${state.players.length} players.`
       }</p>
 
@@ -2778,7 +3280,7 @@ function renderMrWhiteRound() {
 
 function renderRoundPlaying(slip, pinBadgeText) {
   const isHitster = state.gameVariant === "hitster";
-  const blind = state.hideTitleUntilReveal || (isHitster && state.hitsterSource === "random");
+  const blind = state.hideTitleUntilReveal || (isHitster && state.hitsterSource !== "players");
   const spotifyOpenUrl = buildSpotifyOpenUrl(slip);
   const spotifyAppLink = buildSpotifyAppDeepLink(slip);
   const spotifyEmbedUrl = buildSpotifyEmbedUrl(slip);
@@ -2794,7 +3296,7 @@ function renderRoundPlaying(slip, pinBadgeText) {
 
   dom.main.innerHTML = `
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
-      <p class="small-note" style="margin: 0;">${isHitster ? "Hitster" : "Guilty Pot"} · Round ${state.roundIndex + 1} of ${state.potOrder.length}${esc(pinBadgeText)}</p>
+      <p class="small-note" style="margin: 0;">${isHitster ? `Hitster · ${esc(getHitsterDeckLabel(state))}` : "Guilty Pot"} · Round ${state.roundIndex + 1} of ${state.potOrder.length}${esc(pinBadgeText)}</p>
       <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
     </div>
 
@@ -2927,6 +3429,7 @@ function renderVotingAreaHtml(slip, { forceWhoOnly = false } = {}) {
   const showWhoSelect = forceWhoOnly || !isHitsterOnlyRound(state);
   const showYearInput = isHitster && state.hitsterStyle === "year";
   const showTimelineSelect = isHitster && state.hitsterStyle === "timeline";
+  const showBonusInputs = isHitster && state.hitsterBonusGuessEnabled && state.mode !== "room";
 
   const intro =
     state.mode === "room"
@@ -2942,7 +3445,7 @@ function renderVotingAreaHtml(slip, { forceWhoOnly = false } = {}) {
           const picked = meta.guessedPlayerId || (state.currentVotes[voter.id] !== "hitster_locked" ? state.currentVotes[voter.id] : "") || "";
           const locked = Boolean(state.currentVotes[voter.id]);
           const chipsLeft = state.doubleDownChips[voter.id] ?? 0;
-          const tl = state.timelines[voter.id] || createStarterTimeline();
+          const tl = state.timelines[voter.id] || createStarterTimeline(state.hitsterAnchorYear || 2000);
           const slots = getTimelineSlots(tl);
 
           return `
@@ -2975,7 +3478,7 @@ function renderVotingAreaHtml(slip, { forceWhoOnly = false } = {}) {
 
               ${
                 showYearInput
-                  ? `<input type="number" class="text-input" data-table-year="${esc(voter.id)}" min="1950" max="2026" placeholder="Release year" value="${meta.yearGuess ?? ""}" style="width: 120px; min-height: 38px;" aria-label="${esc(voter.name)}'s year guess" />`
+                  ? `<input type="number" class="text-input" data-table-year="${esc(voter.id)}" min="${state.hitsterYearMin || 1950}" max="${state.hitsterYearMax || 2026}" placeholder="Release year" value="${meta.yearGuess ?? ""}" style="width: 120px; min-height: 38px;" aria-label="${esc(voter.name)}'s year guess" />`
                   : ""
               }
 
@@ -2990,6 +3493,14 @@ function renderVotingAreaHtml(slip, { forceWhoOnly = false } = {}) {
                   : ""
               }
             </div>
+            ${
+              showBonusInputs
+                ? `<div class="voter-bonus-row">
+                    <input type="text" class="text-input" data-table-artist="${esc(voter.id)}" placeholder="Bonus: Artist (+1)" value="${esc(meta.artistGuess || "")}" autocomplete="off" />
+                    <input type="text" class="text-input" data-table-title="${esc(voter.id)}" placeholder="Bonus: Song title (+1)" value="${esc(meta.titleGuess || "")}" autocomplete="off" />
+                  </div>`
+                : ""
+            }
           </div>`;
         })
         .join("")}
@@ -3039,6 +3550,22 @@ function wireVotingListeners() {
       persistAndRender();
     });
   });
+
+  dom.main.querySelectorAll("[data-table-artist]").forEach((inp) => {
+    inp.addEventListener("change", (e) => {
+      const voterId = inp.dataset.tableArtist;
+      castVote(state, voterId, { artistGuess: e.target.value.trim() });
+      saveGameState(state);
+    });
+  });
+
+  dom.main.querySelectorAll("[data-table-title]").forEach((inp) => {
+    inp.addEventListener("change", (e) => {
+      const voterId = inp.dataset.tableTitle;
+      castVote(state, voterId, { titleGuess: e.target.value.trim() });
+      saveGameState(state);
+    });
+  });
 }
 
 function renderRoundReveal(slip) {
@@ -3071,6 +3598,11 @@ function renderRoundReveal(slip) {
               }
             </span>
           </div>
+          ${
+            isHitster && slip.originalYearFixed && slip.albumReleaseYear
+              ? `<p class="small-note" style="margin-top: 8px; color: var(--paper-muted);">Original release ${slip.releaseYear} (auto-corrected from ${slip.albumReleaseYear} reissue/compilation)</p>`
+              : ""
+          }
         </article>
 
         ${
@@ -3105,6 +3637,13 @@ function renderRoundReveal(slip) {
                     notes.push(entry.yearOutcome);
                   } else {
                     notes.push("No year guessed");
+                  }
+                  if (entry.artistMatched && entry.titleMatched) {
+                    notes.push(`Artist & Title (+2${entry.earnedChip ? " & +1 chip!" : ""})`);
+                  } else if (entry.artistMatched) {
+                    notes.push("Artist (+1)");
+                  } else if (entry.titleMatched) {
+                    notes.push("Title (+1)");
                   }
                   if (entry.usedDoubleDown) notes.push(entry.isCorrect ? "2x bonus" : "2x miss (-1)");
                   if (entry.speedBonus) notes.push("Fast (+1)");
@@ -3251,6 +3790,27 @@ function renderFinished() {
                 </div>`
                 )
                 .join("")}
+            </div>`
+          : ""
+      }
+
+      ${
+        state.gameVariant === "hitster" && state.hitsterStyle === "timeline" && winner && (state.timelines[winner.id]?.length || 0) > 1
+          ? `<div class="surface-panel" style="margin-top: 24px;">
+              <h2>${esc(winner.name)}'s winning timeline</h2>
+              <p class="small-note">${esc(getHitsterDeckLabel(state))} · ${winner.timelineCount} ${winner.timelineCount === 1 ? "song" : "songs"} placed in chronological order</p>
+              <div class="timeline-strip" style="margin-top: 14px;">
+                ${(state.timelines[winner.id] || [])
+                  .map(
+                    (card) => `
+                  <div class="timeline-card ${card.isAnchor ? "is-anchor" : ""}">
+                    <span class="timeline-card-year">${card.year}</span>
+                    <span class="timeline-card-title">${esc(card.title)}</span>
+                    <span class="timeline-card-artist">${esc(card.artist)}</span>
+                  </div>`
+                  )
+                  .join("")}
+              </div>
             </div>`
           : ""
       }
@@ -3475,7 +4035,7 @@ function renderPhoneClient() {
           ${reconnectBanner}
           <p class="small-note">Game PIN ${esc(formatPinDisplay(runtime.phoneRoomPin))}</p>
           <h1>You're in, ${esc(runtime.phonePlayerName)}!</h1>
-          <p>Watch the host screen — ${room.gameVariant === "hitster" ? "Random Hitster is about to start!" : "your secret Mr. White song card will appear here as soon as the host deals!"}</p>
+          <p>Watch the host screen — ${room.gameVariant === "hitster" ? `Hitster (${esc(room.hitsterDeckLabel || "Curated Deck")}) is about to start!` : "your secret Mr. White song card will appear here as soon as the host deals!"}</p>
         </section>
       `;
       wirePhoneReconnect();
@@ -3667,13 +4227,28 @@ function renderPhoneClient() {
       }
 
       const delta = round.myTotalDelta ?? 0;
+      const bonusBadges = [];
+      if (room.gameVariant === "hitster") {
+        if (room.hitsterStyle === "timeline") {
+          bonusBadges.push(round.myTimelinePlaced ? "Card added to your timeline (+2)" : "Missed timeline slot");
+        }
+        if (round.myArtistMatched && round.myTitleMatched) {
+          bonusBadges.push(`Artist & Title bonus (+2${round.myEarnedChip ? " & +1 chip!" : ""})`);
+        } else if (round.myArtistMatched) {
+          bonusBadges.push("Artist bonus (+1)");
+        } else if (round.myTitleMatched) {
+          bonusBadges.push("Title bonus (+1)");
+        }
+        if (round.mySpeedBonus) bonusBadges.push("Fast Finger (+1)");
+      }
       dom.main.innerHTML = `
         <section class="handoff-stage">
           ${reconnectBanner}
           <p class="small-note">Round ${round.roundNumber} reveal${round.releaseYear ? ` · ${round.releaseYear}` : ""}</p>
           <h1>${esc(room.gameVariant === "hitster" ? String(round.releaseYear || round.title) : round.ownerName || round.title)}</h1>
           <p><strong>${esc(round.title)}</strong> by ${esc(round.artist)}</p>
-          <p class="small-note">Round: <strong>${delta >= 0 ? `+${delta}` : delta}</strong> · Total score: <strong>${room.scores?.[runtime.phonePlayerId] || 0}</strong></p>
+          ${bonusBadges.length > 0 ? `<p class="small-note" style="color: ${delta > 0 ? "var(--accent)" : "var(--text-muted)"};">${esc(bonusBadges.join(" · "))}</p>` : ""}
+          <p class="small-note">Round: <strong>${delta >= 0 ? `+${delta}` : delta}</strong> · Total score: <strong>${room.scores?.[runtime.phonePlayerId] || 0}</strong>${room.gameVariant === "hitster" && room.hitsterStyle === "timeline" ? ` · Timeline: <strong>${Math.max(0, (room.myTimeline?.length || 1) - 1)}</strong> cards` : ""}</p>
         </section>
       `;
       wirePhoneReconnect();
@@ -3682,11 +4257,17 @@ function renderPhoneClient() {
 
     // 4) Active Voting / Timeline Placement Screen!
     const roundKey = `${room.gameVariant}_${round.roundNumber}_${round.subPhase}`;
+    const yearMin = Number(room.hitsterYearMin) || 1960;
+    const yearMax = Number(room.hitsterYearMax) || 2026;
+    const defaultYear = Math.max(yearMin, Math.min(yearMax, Number(room.hitsterAnchorYear) || Math.round((yearMin + yearMax) / 2)));
+
     if (runtime.phoneVoteDraft.roundKey !== roundKey) {
       runtime.phoneVoteDraft = {
         guessedPlayerId: room.myVote && room.myVote !== "hitster_locked" ? room.myVote : "",
-        yearGuess: room.myVoteMeta?.yearGuess || 2000,
+        yearGuess: room.myVoteMeta?.yearGuess || defaultYear,
         timelineSlot: room.myVoteMeta?.timelineSlot ?? null,
+        artistGuess: room.myVoteMeta?.artistGuess || "",
+        titleGuess: room.myVoteMeta?.titleGuess || "",
         doubleDown: Boolean(room.myVoteMeta?.doubleDown),
         roundKey,
       };
@@ -3697,7 +4278,7 @@ function renderPhoneClient() {
     const isHitster = !isMrWhiteVote && room.gameVariant === "hitster";
     const showWhoGrid = isMrWhiteVote || room.gameVariant === "guilty_pot" || (isHitster && room.hitsterSource === "players" && room.hitsterAlsoGuessOwner);
     const chipsLeft = room.myChips ?? 0;
-    const timeline = room.myTimeline || createStarterTimeline();
+    const timeline = room.myTimeline || createStarterTimeline(room.hitsterAnchorYear || 2000);
     const slots = getTimelineSlots(timeline);
 
     const canLock = isHitster
@@ -3710,7 +4291,7 @@ function renderPhoneClient() {
       <section class="surface-panel" style="max-width: 560px; margin: 0 auto;">
         ${reconnectBanner}
         ${renderBlitzBarHtml(room.timerSeconds, room.roundStartedAt)}
-        <p class="small-note">${isMrWhiteVote ? `Music Mr. White · Round ${round.roundNumber}` : `Round ${round.roundNumber} of ${round.totalRounds}`}</p>
+        <p class="small-note">${isMrWhiteVote ? `Music Mr. White · Round ${round.roundNumber}` : `${isHitster && room.hitsterDeckLabel ? `${esc(room.hitsterDeckLabel)} · ` : ""}Round ${round.roundNumber} of ${round.totalRounds}`}</p>
         <h2>${isMrWhiteVote ? "Who is Mr. White?" : isHitster ? (room.hitsterStyle === "timeline" ? "Place on your Hitster timeline" : "Guess the release year") : esc(round.title)}</h2>
         ${!isMrWhiteVote && !isHitster ? `<p class="small-note" style="margin-bottom: 12px;">${esc(round.artist)}</p>` : ""}
 
@@ -3735,8 +4316,12 @@ function renderPhoneClient() {
           isHitster && room.hitsterStyle === "year"
             ? `<div class="hitster-panel" style="border-top: none; padding-top: 4px;">
                 <div class="year-slider-row">
-                  <input type="range" class="year-range" id="phone-year-slider" min="1960" max="2026" value="${esc(draft.yearGuess || 2000)}" />
-                  <span class="year-readout" id="phone-year-readout">${esc(draft.yearGuess || 2000)}</span>
+                  <input type="range" class="year-range" id="phone-year-slider" min="${yearMin}" max="${yearMax}" value="${esc(draft.yearGuess || defaultYear)}" />
+                  <span class="year-readout" id="phone-year-readout">${esc(draft.yearGuess || defaultYear)}</span>
+                </div>
+                <div style="display: flex; justify-content: space-between; font-size: var(--text-sm); color: var(--text-muted); margin-top: 4px;">
+                  <span>${yearMin}</span>
+                  <span>${yearMax}</span>
                 </div>
               </div>`
             : ""
@@ -3745,13 +4330,13 @@ function renderPhoneClient() {
         ${
           isHitster && room.hitsterStyle === "timeline"
             ? `<div class="hitster-panel" style="border-top: none; padding-top: 4px;">
-                <p class="small-note">Tap the slot where this song belongs chronologically (+2 pts):</p>
+                <p class="small-note">Tap the slot where this song belongs chronologically (+2 pts${room.hitsterYearGrace ? " · ±1 yr grace" : ""}):</p>
                 <div class="timeline-strip">
                   ${slots
                     .map((slot, idx) => {
                       const cardHtml =
                         idx < timeline.length
-                          ? `<div class="timeline-card"><span class="timeline-card-year">${timeline[idx].year}</span><span class="timeline-card-title">${esc(timeline[idx].title)}</span></div>`
+                          ? `<div class="timeline-card ${timeline[idx].isAnchor ? "is-anchor" : ""}"><span class="timeline-card-year">${timeline[idx].year}</span><span class="timeline-card-title">${esc(timeline[idx].title)}</span></div>`
                           : "";
                       return `
                         <button type="button" class="timeline-slot-btn ${draft.timelineSlot === slot.index ? "is-selected" : ""}" data-phone-slot="${slot.index}">+ ${esc(slot.label)}</button>
@@ -3759,6 +4344,18 @@ function renderPhoneClient() {
                       `;
                     })
                     .join("")}
+                </div>
+              </div>`
+            : ""
+        }
+
+        ${
+          isHitster && room.hitsterBonusGuessEnabled
+            ? `<div class="hitster-bonus-box">
+                <p class="small-note" style="margin-bottom: 8px;">Optional bonus: name the Artist (+1) or Song (+1) — nail both for +1 Double Down chip!</p>
+                <div class="voter-bonus-row">
+                  <input type="text" class="text-input" id="phone-artist-guess" placeholder="Artist (optional)" value="${esc(draft.artistGuess || "")}" autocomplete="off" />
+                  <input type="text" class="text-input" id="phone-title-guess" placeholder="Song title (optional)" value="${esc(draft.titleGuess || "")}" autocomplete="off" />
                 </div>
               </div>`
             : ""
@@ -3795,6 +4392,12 @@ function renderPhoneClient() {
       draft.doubleDown = !draft.doubleDown;
       renderPhoneClient();
     });
+    document.getElementById("phone-artist-guess")?.addEventListener("input", (e) => {
+      draft.artistGuess = e.target.value;
+    });
+    document.getElementById("phone-title-guess")?.addEventListener("input", (e) => {
+      draft.titleGuess = e.target.value;
+    });
     const phoneSlider = document.getElementById("phone-year-slider");
     if (phoneSlider) {
       phoneSlider.addEventListener("input", (e) => {
@@ -3816,6 +4419,8 @@ function renderPhoneClient() {
           guessedPlayerId: showWhoGrid ? draft.guessedPlayerId : "",
           yearGuess: isHitster && room.hitsterStyle === "year" ? draft.yearGuess : null,
           timelineSlot: isHitster && room.hitsterStyle === "timeline" ? draft.timelineSlot : null,
+          artistGuess: isHitster && room.hitsterBonusGuessEnabled ? String(draft.artistGuess || "").trim() : "",
+          titleGuess: isHitster && room.hitsterBonusGuessEnabled ? String(draft.titleGuess || "").trim() : "",
           doubleDown: Boolean(draft.doubleDown),
         };
         await runtime.phoneClient.submitVote(payload);
