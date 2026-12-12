@@ -339,6 +339,9 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                         self.send_json(404, {"error": "Room not found"})
                         return
                     if role == "player":
+                        if player_id and player_id in (room.get("kickedIds") or []):
+                            self.send_json(403, {"kicked": True, "error": "You were removed from this game by the host."})
+                            return
                         # Redact secret song owners from other players before reveal
                         safe_room = build_player_view(room, player_id)
                         self.send_json(200, safe_room)
@@ -372,6 +375,7 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                     "songsPerPlayer": int(body.get("songsPerPlayer", 2)),
                     "hideTitleUntilReveal": bool(body.get("hideTitleUntilReveal", False)),
                     "players": body.get("players", []),
+                    "kickedIds": [],
                     "submissions": [],   # [{id, playerId, title, artist, ...}]
                     "currentRound": None,
                     "votes": {},         # {voterId: guessedPlayerId}
@@ -506,8 +510,34 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                     self.send_json(200, {"ok": True, "room": build_player_view(room, player_id)})
                     return
 
+                if action == "kick":
+                    player_id = str(body.get("playerId", ""))
+                    if not player_id:
+                        self.send_json(400, {"error": "Player ID is required"})
+                        return
+                    kicked = room.setdefault("kickedIds", [])
+                    if player_id not in kicked:
+                        kicked.append(player_id)
+                    room["players"] = [p for p in room.get("players", []) if p.get("id") != player_id]
+                    room["submissions"] = [s for s in room.get("submissions", []) if s.get("playerId") != player_id]
+                    room.get("votes", {}).pop(player_id, None)
+                    room.get("scores", {}).pop(player_id, None)
+                    self.send_json(200, {"ok": True, "room": room})
+                    return
+
                 if action == "sync":
                     # Host pushes authoritative game phase/round/players/scores/mode
+                    kicked_set = set(room.get("kickedIds") or [])
+                    if "players" in body and isinstance(body["players"], list):
+                        incoming_players = [p for p in body["players"] if p.get("id") not in kicked_set]
+                        incoming_ids = {p.get("id") for p in incoming_players}
+                        # Preserve any phone player who JUST joined via local HTTP before host polled them
+                        for existing_p in room.get("players", []):
+                            epid = existing_p.get("id")
+                            if epid and epid not in incoming_ids and epid not in kicked_set and existing_p.get("joinedViaPhone"):
+                                incoming_players.append(existing_p)
+                                incoming_ids.add(epid)
+                        room["players"] = incoming_players
                     for key in (
                         "phase", "gameVariant", "hitsterSource", "hitsterStyle", "hitsterAlsoGuessOwner",
                         "hitsterDeckLabel", "hitsterBonusGuessEnabled", "hitsterYearGrace",
@@ -515,7 +545,7 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                         "mrWhiteStyle", "mrWhiteAutoRoles", "mrWhiteUndercoverCount", "mrWhiteMrWhiteCount",
                         "mrWhiteLastChanceEnabled", "mrWhiteProtectFirstSpeaker", "mrWhiteTieRule",
                         "timerSeconds", "doubleDownEnabled",
-                        "songsPerPlayer", "hideTitleUntilReveal", "players", "currentRound",
+                        "songsPerPlayer", "hideTitleUntilReveal", "currentRound",
                         "scores", "doubleDownChips", "timelines", "roundStartedAt", "mrWhite",
                         "showdown", "twist", "bingo"
                     ):

@@ -326,10 +326,53 @@ export function addPlayer(state, rawName) {
 
 export function removePlayer(state, playerId) {
   state.players = state.players.filter((p) => p.id !== playerId);
-  state.slips = state.slips.filter((s) => s.playerId !== playerId);
   delete state.scores[playerId];
   delete state.doubleDownChips[playerId];
   delete state.timelines[playerId];
+  delete state.currentVotes[playerId];
+  delete state.currentVoteMeta[playerId];
+
+  // Remove their slips cleanly: all slips before rounds start, or only unplayed future slips mid-game
+  if (state.phase === "lobby" || state.phase === "collect" || state.phase === "pot_ready") {
+    const removedSlipIds = new Set(state.slips.filter((s) => s.playerId === playerId).map((s) => s.id));
+    state.slips = state.slips.filter((s) => s.playerId !== playerId);
+    if (Array.isArray(state.potOrder)) {
+      state.potOrder = state.potOrder.filter((id) => !removedSlipIds.has(id));
+    }
+  } else if (state.phase === "round" && Array.isArray(state.potOrder)) {
+    const keptPastAndCurrent = new Set(state.potOrder.slice(0, state.roundIndex + 1));
+    const removedFutureIds = new Set(
+      state.slips
+        .filter((s) => s.playerId === playerId && !keptPastAndCurrent.has(s.id))
+        .map((s) => s.id)
+    );
+    state.potOrder = state.potOrder.filter((id, idx) => idx <= state.roundIndex || !removedFutureIds.has(id));
+    state.slips = state.slips.filter((s) => !removedFutureIds.has(s.id));
+  }
+
+  // Clean up mode-specific state
+  if (state.mrWhite) {
+    if (Array.isArray(state.mrWhite.aliveIds)) {
+      state.mrWhite.aliveIds = state.mrWhite.aliveIds.filter((id) => id !== playerId);
+    }
+    if (Array.isArray(state.mrWhite.speakingOrder)) {
+      state.mrWhite.speakingOrder = state.mrWhite.speakingOrder.filter((id) => id !== playerId);
+    }
+    if (Array.isArray(state.mrWhite.tieCandidates)) {
+      state.mrWhite.tieCandidates = state.mrWhite.tieCandidates.filter((id) => id !== playerId);
+    }
+    if (state.mrWhite.roles) {
+      delete state.mrWhite.roles[playerId];
+    }
+  }
+  if (state.bingo) {
+    if (state.bingo.cards) delete state.bingo.cards[playerId];
+    if (state.bingo.marks) delete state.bingo.marks[playerId];
+    if (state.bingo.lastFalseSquares) delete state.bingo.lastFalseSquares[playerId];
+  }
+  if (state.showdown && state.roundSubPhase === "showdown_submit" && Array.isArray(state.showdown.entries)) {
+    state.showdown.entries = state.showdown.entries.filter((e) => e.playerId !== playerId);
+  }
 }
 
 export function getPlayerById(state, playerId) {

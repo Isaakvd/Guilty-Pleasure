@@ -253,6 +253,7 @@ const runtime = {
   phoneRoomPin: "",
   phoneJoining: false,
   phoneJoinStatus: "",
+  phoneSyncingSlips: false,
   phoneDisconnected: false,
   phonePlayerId: "",
   phonePlayerName: "",
@@ -1285,6 +1286,26 @@ async function handleCreatePlaylist() {
    Scoreboard Modal
    ========================================================================== */
 
+function kickPlayerFromSession(playerId) {
+  const target = getPlayerById(state, playerId);
+  if (!target) return;
+  const confirmMsg =
+    state.phase === "collect" || state.phase === "lobby"
+      ? `Remove "${target.name}" from this lobby? Their songs will also be removed.`
+      : `Remove "${target.name}" from the game? They will be disconnected and their unplayed songs removed.`;
+  if (!window.confirm(confirmMsg)) return;
+
+  removePlayer(state, playerId);
+  if (state.mode === "room" && runtime.roomHost) {
+    runtime.roomHost.kickPlayer(playerId, "You were removed from this game by the host.").catch(() => {});
+  }
+  persistAndRender();
+  if (!dom.scoreboardModal.classList.contains("hidden")) {
+    openScoreboardModal();
+  }
+  showToast(`Removed ${target.name} from the session.`);
+}
+
 function openScoreboardModal() {
   const board = getSortedLeaderboard(state);
   const subtitle =
@@ -1314,12 +1335,18 @@ function openScoreboardModal() {
                 </div>
               </div>
             </div>
-            <span class="leaderboard-score">${p.score}</span>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span class="leaderboard-score">${p.score}</span>
+              <button type="button" class="btn-danger-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} from session">Remove</button>
+            </div>
           </li>`
         )
         .join("")}
     </ul>
   `;
+  dom.scoreboardModalBody.querySelectorAll("[data-kick-player]").forEach((btn) => {
+    btn.addEventListener("click", () => kickPlayerFromSession(btn.dataset.kickPlayer));
+  });
   dom.scoreboardModal.classList.remove("hidden");
 }
 
@@ -1592,19 +1619,28 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
       render();
       return existing;
     },
-    onPlayerSubmit: (playerId, slips) => {
+    onPlayerSubmit: (playerId, slips, playerName = "") => {
       const canSubmit =
         state.phase === "collect" ||
         (state.gameVariant === "prompt_showdown" && state.phase === "round" && state.roundSubPhase === "showdown_submit");
-      if (!canSubmit) return;
+      if (!canSubmit) return 0;
+      let targetPlayer = state.players.find((p) => p.id === playerId);
+      if (!targetPlayer && playerName) {
+        targetPlayer = state.players.find((p) => p.name.toLowerCase() === String(playerName).trim().toLowerCase());
+      }
+      const resolvedId = targetPlayer ? targetPlayer.id : playerId;
       const limit = getRequiredSlipsPerPlayer(state);
-      state.slips = state.slips.filter((s) => s.playerId !== playerId);
+      state.slips = state.slips.filter((s) => s.playerId !== resolvedId);
+      let added = 0;
       for (const s of slips.slice(0, limit)) {
-        addSlipToPot(state, playerId, s);
+        const res = addSlipToPot(state, resolvedId, s);
+        if (res.ok) added += 1;
       }
       playSlipDrop();
       saveGameState(state);
       render();
+      syncHostMirrorToLocal().catch(() => {});
+      return added;
     },
     onPlayerVote: (voterId, payload) => {
       const votingOpen =
@@ -3613,7 +3649,10 @@ function renderCollectRoomHost() {
                           <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
                           <span class="player-name">${esc(p.name)}</span>
                         </div>
-                        ${rightText}
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                          ${rightText}
+                          <button type="button" class="btn-danger-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} from lobby">Remove</button>
+                        </div>
                       </li>`;
                     })
                     .join("")}
@@ -3662,6 +3701,10 @@ function renderCollectRoomHost() {
   if (isClassicMrWhite(state)) {
     wireMrWhiteRoleConfigListeners();
   }
+
+  dom.main.querySelectorAll("[data-kick-player]").forEach((btn) => {
+    btn.addEventListener("click", () => kickPlayerFromSession(btn.dataset.kickPlayer));
+  });
 
   document.getElementById("btn-retry-lobby-signal")?.addEventListener("click", () => {
     runtime.roomHost?.reconnectSignaling();
@@ -5845,6 +5888,20 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
         playerName: runtime.phonePlayerName,
         draftSlips: runtime.phoneDraftSlips,
       });
+      // Update lightweight sync indicator in-place during collect without rebuilding inputs!
+      const syncStatusEl = document.getElementById("phone-sync-status");
+      if (syncStatusEl) {
+        const synced = Array.isArray(roomView?.mySlips) ? roomView.mySlips.length : 0;
+        const localLen = runtime.phoneDraftSlips.length;
+        if (localLen > 0) {
+          syncStatusEl.className = `phone-sync-line ${synced >= localLen ? "is-synced" : "is-pending"}`;
+          syncStatusEl.innerHTML =
+            synced >= localLen
+              ? `Synced with host (${synced}/${roomView.songsPerPlayer || localLen}) ✓`
+              : `Host has ${synced} of your ${localLen} songs — <button type="button" class="text-btn" id="btn-phone-resync-slips" style="padding: 0 6px;">Re-sync now</button>`;
+          document.getElementById("btn-phone-resync-slips")?.addEventListener("click", () => resyncPhoneSlipsToHost());
+        }
+      }
       // Skip full DOM rebuild whenever nothing visible on this phone screen changed!
       // Prevents wiping text inputs, search results, or mobile keyboards on background broadcasts.
       if (!wasDisconnected && prevSig === nextSig) {
@@ -5867,6 +5924,23 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
     onDisconnect: () => {
       runtime.phoneDisconnected = true;
       render();
+    },
+    onReconnected: async (res) => {
+      runtime.phoneDisconnected = false;
+      if (res?.player?.id) runtime.phonePlayerId = res.player.id;
+      if (res?.room) runtime.phoneRoomView = res.room;
+      showToast("Reconnected to game!", "success");
+      // Automatically re-push any locally drafted songs that the host hasn't received yet!
+      const hostCount = Array.isArray(res?.room?.mySlips) ? res.room.mySlips.length : 0;
+      const inCollect = res?.room?.phase === "collect" || res?.room?.currentRound?.subPhase === "showdown_submit";
+      if (inCollect && runtime.phoneDraftSlips.length > 0 && hostCount !== runtime.phoneDraftSlips.length) {
+        await resyncPhoneSlipsToHost({ quiet: true });
+      }
+      render();
+    },
+    onKicked: (msg) => {
+      leavePhoneRoom();
+      showToast(msg || "You were removed from this game by the host.", "error");
     },
     onError: (msg) => showToast(msg, "error"),
   });
@@ -5894,6 +5968,12 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
       draftSlips: runtime.phoneDraftSlips,
     });
     sessionStorage.setItem("guilty_tracker_tab_role", "player");
+    // If phone already had drafted songs from before a refresh/reconnect and host shows fewer, push them immediately!
+    const hostCount = Array.isArray(res.room?.mySlips) ? res.room.mySlips.length : 0;
+    const inCollect = res.room?.phase === "collect" || res.room?.currentRound?.subPhase === "showdown_submit";
+    if (inCollect && runtime.phoneDraftSlips.length > 0 && hostCount !== runtime.phoneDraftSlips.length) {
+      resyncPhoneSlipsToHost({ quiet: true });
+    }
     if (!silent) showToast(`Joined game ${formatPinDisplay(cleanPin)}!`, "success");
   } catch (err) {
     client.close();
@@ -5910,6 +5990,61 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
     runtime.phoneJoining = false;
     runtime.phoneJoinStatus = "";
     render();
+  }
+}
+
+function updatePhoneSyncStatusInPlace(roomView) {
+  const syncStatusEl = document.getElementById("phone-sync-status");
+  if (!syncStatusEl) return;
+  const localLen = runtime.phoneDraftSlips.length;
+  if (localLen === 0) {
+    syncStatusEl.className = "";
+    syncStatusEl.innerHTML = "";
+    return;
+  }
+  const synced = Array.isArray(roomView?.mySlips) ? roomView.mySlips.length : 0;
+  const needed = roomView?.songsPerPlayer || localLen;
+  if (runtime.phoneSyncingSlips) {
+    syncStatusEl.className = "phone-sync-line is-pending";
+    syncStatusEl.textContent = "Syncing songs with host...";
+  } else if (synced >= localLen) {
+    syncStatusEl.className = "phone-sync-line is-synced";
+    syncStatusEl.textContent = `Synced with host (${synced}/${needed}) ✓`;
+  } else {
+    syncStatusEl.className = "phone-sync-line is-pending";
+    syncStatusEl.innerHTML = `Host has ${synced} of your ${localLen} songs — <button type="button" class="text-btn" id="btn-phone-resync-slips" style="padding: 0 6px;">Re-sync now</button>`;
+    document.getElementById("btn-phone-resync-slips")?.addEventListener("click", () => resyncPhoneSlipsToHost());
+  }
+}
+
+async function resyncPhoneSlipsToHost({ quiet = false } = {}) {
+  if (!runtime.phoneClient) return false;
+  runtime.phoneSyncingSlips = true;
+  updatePhoneSyncStatusInPlace(runtime.phoneRoomView);
+  try {
+    savePhoneSession({
+      pin: runtime.phoneRoomPin,
+      playerId: runtime.phonePlayerId,
+      playerName: runtime.phonePlayerName,
+      draftSlips: runtime.phoneDraftSlips,
+    });
+    const ack = await runtime.phoneClient.submitSlips(runtime.phoneDraftSlips);
+    if (ack?.room) {
+      runtime.phoneRoomView = ack.room;
+    }
+    runtime.phoneDisconnected = false;
+    if (!quiet) showToast("Songs synced with host!", "success");
+    return true;
+  } catch (err) {
+    if (!quiet) showToast(err.message || "Could not sync songs with host.", "error");
+    return false;
+  } finally {
+    runtime.phoneSyncingSlips = false;
+    if (isUserTypingInForm()) {
+      updatePhoneSyncStatusInPlace(runtime.phoneRoomView);
+    } else {
+      renderPhoneClient();
+    }
   }
 }
 
@@ -5997,6 +6132,8 @@ function renderPhoneClient() {
     }
 
     const mySlips = runtime.phoneDraftSlips;
+    const hostSyncedCount = Array.isArray(room.mySlips) ? room.mySlips.length : 0;
+    const isSynced = mySlips.length === 0 || hostSyncedCount >= mySlips.length;
     const remaining = Math.max(0, needed - mySlips.length);
     let roleBanner = "";
     if (isMrWhiteTheme) {
@@ -6009,6 +6146,19 @@ function renderPhoneClient() {
       }
     }
 
+    const syncLineHtml =
+      mySlips.length > 0
+        ? `<div id="phone-sync-status" class="phone-sync-line ${runtime.phoneSyncingSlips || !isSynced ? "is-pending" : "is-synced"}">
+            ${
+              runtime.phoneSyncingSlips
+                ? "Syncing songs with host..."
+                : isSynced
+                  ? `Synced with host (${hostSyncedCount}/${needed}) ✓`
+                  : `Host has ${hostSyncedCount} of your ${mySlips.length} songs — <button type="button" class="text-btn" id="btn-phone-resync-slips" style="padding: 0 6px;">Re-sync now</button>`
+            }
+          </div>`
+        : `<div id="phone-sync-status"></div>`;
+
     dom.main.innerHTML = `
       <section class="surface-panel" style="max-width: 560px; margin: 0 auto;">
         ${reconnectBanner}
@@ -6016,6 +6166,7 @@ function renderPhoneClient() {
         <h2>Hi ${esc(runtime.phonePlayerName)}, drop your songs</h2>
         ${roleBanner}
         <p class="small-note">${remaining > 0 ? `Drop ${remaining} more ${remaining === 1 ? "song" : "songs"} secretly.` : "You're all set! Watch the host screen."}</p>
+        ${syncLineHtml}
 
         ${
           remaining > 0 && (!isMrWhiteTheme || room.isMrWhite || room.secretTheme)
@@ -6047,14 +6198,25 @@ function renderPhoneClient() {
     `;
 
     wirePhoneReconnect();
+    document.getElementById("btn-phone-resync-slips")?.addEventListener("click", () => resyncPhoneSlipsToHost());
     const syncDraft = async () => {
+      runtime.phoneSyncingSlips = true;
+      savePhoneSession({ pin: runtime.phoneRoomPin, playerId: runtime.phonePlayerId, playerName: runtime.phonePlayerName, draftSlips: runtime.phoneDraftSlips });
+      renderPhoneClient();
       try {
-        savePhoneSession({ pin: runtime.phoneRoomPin, playerId: runtime.phonePlayerId, playerName: runtime.phonePlayerName, draftSlips: runtime.phoneDraftSlips });
-        await runtime.phoneClient.submitSlips(runtime.phoneDraftSlips);
+        const ack = await runtime.phoneClient.submitSlips(runtime.phoneDraftSlips);
+        if (ack?.room) runtime.phoneRoomView = ack.room;
+        runtime.phoneDisconnected = false;
         playSlipDrop();
-        renderPhoneClient();
       } catch (err) {
-        showToast(err.message || "Could not sync slip.", "error");
+        showToast(err.message || "Could not sync slip with host — tap Re-sync.", "error");
+      } finally {
+        runtime.phoneSyncingSlips = false;
+        if (isUserTypingInForm()) {
+          updatePhoneSyncStatusInPlace(runtime.phoneRoomView);
+        } else {
+          renderPhoneClient();
+        }
       }
     };
 

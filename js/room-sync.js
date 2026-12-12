@@ -11,10 +11,19 @@ const ICE_SERVERS = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun2.l.google.com:19302" },
-  { urls: "stun:stun3.l.google.com:19302" },
-  { urls: "stun:stun4.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
   { urls: "stun:global.stun.twilio.com:3478" },
+  // Public TURN relay over ports 80/443 (UDP & TCP) so 4G/5G CGNAT & isolated Wi-Fi phones can connect!
+  {
+    urls: [
+      "turn:openrelay.metered.ca:80",
+      "turn:openrelay.metered.ca:80?transport=tcp",
+      "turn:openrelay.metered.ca:443",
+      "turn:openrelay.metered.ca:443?transport=tcp",
+    ],
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
 ];
 
 const PEER_CONFIG = {
@@ -339,7 +348,20 @@ export class KahootRoomHost {
 
     if (msg.type === "submit" && msg.playerId) {
       entry.playerId = msg.playerId;
-      this.onPlayerSubmit?.(msg.playerId, Array.isArray(msg.slips) ? msg.slips : []);
+      const storedCount = this.onPlayerSubmit?.(
+        msg.playerId,
+        Array.isArray(msg.slips) ? msg.slips : [],
+        String(msg.playerName || "")
+      );
+      const roomView = this.buildPlayerView(entry.playerId);
+      if (msg.requestId) {
+        this._safeSend(conn, {
+          type: "submit_ack",
+          requestId: String(msg.requestId),
+          count: typeof storedCount === "number" ? storedCount : (roomView?.mySlips?.length || 0),
+          room: roomView,
+        });
+      }
       this._scheduleBroadcast();
       return;
     }
@@ -357,6 +379,13 @@ export class KahootRoomHost {
         entryId: String(msg.entryId || "").slice(0, 64),
         doubleDown: Boolean(msg.doubleDown),
       });
+      if (msg.requestId) {
+        this._safeSend(conn, {
+          type: "vote_ack",
+          requestId: String(msg.requestId),
+          room: this.buildPlayerView(entry.playerId),
+        });
+      }
       this._scheduleBroadcast();
       return;
     }
@@ -364,6 +393,13 @@ export class KahootRoomHost {
     if (msg.type === "action" && msg.playerId) {
       entry.playerId = msg.playerId;
       this.onPlayerAction?.(msg.playerId, String(msg.action || ""), msg.payload || {});
+      if (msg.requestId) {
+        this._safeSend(conn, {
+          type: "action_ack",
+          requestId: String(msg.requestId),
+          room: this.buildPlayerView(entry.playerId),
+        });
+      }
       this._scheduleBroadcast();
       return;
     }
@@ -371,6 +407,13 @@ export class KahootRoomHost {
     if (msg.type === "mrwhite_guess" && msg.playerId) {
       entry.playerId = msg.playerId;
       this.onMrWhiteGuess?.(msg.playerId, String(msg.guess || "").slice(0, 120));
+      if (msg.requestId) {
+        this._safeSend(conn, {
+          type: "mrwhite_guess_ack",
+          requestId: String(msg.requestId),
+          room: this.buildPlayerView(entry.playerId),
+        });
+      }
       this._scheduleBroadcast();
       return;
     }
@@ -463,6 +506,30 @@ export class KahootRoomHost {
     }
   }
 
+  async kickPlayer(playerId, message = "You were removed from this game by the host.") {
+    if (!playerId) return;
+    for (const [peerKey, entry] of this.connections.entries()) {
+      if (entry.playerId === playerId) {
+        this._safeSend(entry.conn, { type: "kicked", message });
+        this.connections.delete(peerKey);
+        window.setTimeout(() => {
+          try { entry.conn.close(); } catch {}
+        }, 160);
+      }
+    }
+    if (this.pin) {
+      try {
+        await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/kick`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ playerId }),
+        });
+      } catch {
+        // Optional local mirror
+      }
+    }
+  }
+
   close() {
     if (this.localPollTimer) {
       window.clearInterval(this.localPollTimer);
@@ -505,26 +572,42 @@ export class KahootRoomHost {
  * Phone / Player side of a Kahoot-style PIN room.
  */
 export class KahootRoomPlayer {
-  constructor({ onStateUpdate, onDisconnect, onError, onProgress }) {
+  constructor({ onStateUpdate, onDisconnect, onReconnected, onKicked, onError, onProgress }) {
     this.pin = "";
     this.peer = null;
     this.conn = null;
     this.transport = "idle"; // peerjs | local
     this.playerId = "";
+    this.playerName = "";
+    this.playerColor = "";
     this.localPollTimer = null;
     this.pendingSearches = new Map();
+    this.pendingAcks = new Map();
+    this._heartbeatTimer = null;
+    this._pongTimer = null;
+    this._reconnectingPromise = null;
+    this._kicked = false;
+    this._closedIntentionally = false;
+    this._onVisibility = null;
+    this._onOnline = null;
     this.onStateUpdate = onStateUpdate;
     this.onDisconnect = onDisconnect;
+    this.onReconnected = onReconnected;
+    this.onKicked = onKicked;
     this.onError = onError;
     this.onProgress = onProgress;
   }
 
   async join(rawPin, { name, color, existingPlayerId = "" }) {
     this.close();
+    this._kicked = false;
+    this._closedIntentionally = false;
     const pin = normalizePin(rawPin);
     if (!pin) throw new Error("Enter the Game PIN shown on the host screen.");
     if (!String(name || "").trim()) throw new Error("Enter your name first.");
     this.pin = pin;
+    this.playerName = String(name || "").trim();
+    this.playerColor = color || "";
 
     // 1) Fast LAN path: if served directly from local server.py, join immediately (<50ms, immune to NAT/WebRTC issues)
     if (isLikelyLocalHost()) {
@@ -548,7 +631,7 @@ export class KahootRoomPlayer {
         try {
           if (attempt > 1) {
             this.onProgress?.("Retrying connection...");
-            const jitterMs = 650 + Math.floor(Math.random() * 650);
+            const jitterMs = 600 + Math.floor(Math.random() * 600);
             await new Promise((r) => window.setTimeout(r, jitterMs));
           } else {
             this.onProgress?.("Connecting to lobby...");
@@ -556,6 +639,7 @@ export class KahootRoomPlayer {
           const result = await this._joinViaPeer(pin, { name, color, existingPlayerId, attempt });
           this.transport = "peerjs";
           this.playerId = result.player.id;
+          this._startHeartbeat();
           return result;
         } catch (peerErr) {
           lastPeerErr = peerErr;
@@ -582,6 +666,98 @@ export class KahootRoomPlayer {
     this.playerId = localRes.player.id;
     this._startLocalPolling();
     return localRes;
+  }
+
+  _startHeartbeat() {
+    this._stopHeartbeat();
+    if (this.transport !== "peerjs") return;
+
+    const sendPing = () => {
+      if (this._closedIntentionally || this._kicked) return;
+      if (!this.conn || !this.conn.open) {
+        this._triggerAutoReconnect();
+        return;
+      }
+      if (this._pongTimer) return; // Ping already in flight
+      try {
+        this.conn.send({ type: "ping" });
+      } catch {
+        this._triggerAutoReconnect();
+        return;
+      }
+      this._pongTimer = window.setTimeout(() => {
+        this._pongTimer = null;
+        // Socket silently died (e.g., mobile screen lock / switched to Spotify)
+        this._triggerAutoReconnect();
+      }, 3800);
+    };
+
+    this._heartbeatTimer = window.setInterval(sendPing, 8500);
+    this._onVisibility = () => {
+      if (document.visibilityState === "visible") sendPing();
+    };
+    this._onOnline = () => sendPing();
+    document.addEventListener("visibilitychange", this._onVisibility);
+    window.addEventListener("online", this._onOnline);
+  }
+
+  _stopHeartbeat() {
+    if (this._heartbeatTimer) {
+      window.clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+    if (this._pongTimer) {
+      window.clearTimeout(this._pongTimer);
+      this._pongTimer = null;
+    }
+    if (this._onVisibility) {
+      document.removeEventListener("visibilitychange", this._onVisibility);
+      this._onVisibility = null;
+    }
+    if (this._onOnline) {
+      window.removeEventListener("online", this._onOnline);
+      this._onOnline = null;
+    }
+  }
+
+  async _triggerAutoReconnect() {
+    if (this._closedIntentionally || this._kicked || !this.pin || !this.playerName) return false;
+    if (this._reconnectingPromise) return this._reconnectingPromise;
+
+    this._stopHeartbeat();
+    this.onDisconnect?.();
+
+    this._reconnectingPromise = (async () => {
+      try {
+        if (this.conn) {
+          try { this.conn.close(); } catch {}
+          this.conn = null;
+        }
+        if (this.peer) {
+          try { this.peer.destroy(); } catch {}
+          this.peer = null;
+        }
+
+        const result = await this._joinViaPeer(this.pin, {
+          name: this.playerName,
+          color: this.playerColor,
+          existingPlayerId: this.playerId,
+          attempt: 1,
+        });
+        if (this._closedIntentionally || this._kicked) return false;
+        this.transport = "peerjs";
+        this.playerId = result.player.id;
+        this._startHeartbeat();
+        this.onReconnected?.(result);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this._reconnectingPromise = null;
+      }
+    })();
+
+    return this._reconnectingPromise;
   }
 
   _joinViaPeer(pin, { name, color, existingPlayerId, attempt = 1 }) {
@@ -630,9 +806,25 @@ export class KahootRoomPlayer {
         if (settled) return;
         stage = "connecting";
         this.onProgress?.(attempt > 1 ? "Retrying direct link..." : "Joining room...");
-        const conn = peer.connect(`${PEER_PREFIX}${pin}`, { reliable: true });
+        const conn = peer.connect(`${PEER_PREFIX}${pin}`, { reliable: true, serialization: "json" });
         this.peer = peer;
         this.conn = conn;
+
+        // Detect ICE failures quickly instead of waiting the full 10-12s timeout!
+        try {
+          const pc = conn.peerConnection;
+          if (pc) {
+            pc.addEventListener("iceconnectionstatechange", () => {
+              if (!settled && pc.iceConnectionState === "failed") {
+                failAttempt(
+                  `Found room ${formatPinDisplay(pin)}, but direct connection failed on this network. Retrying...`
+                );
+              }
+            });
+          }
+        } catch {
+          // Ignore if peerConnection isn't exposed yet
+        }
 
         const sendJoinPayload = () => {
           if (!conn.open || settled) return;
@@ -662,6 +854,25 @@ export class KahootRoomPlayer {
 
         conn.on("data", (msg) => {
           if (!msg || typeof msg !== "object") return;
+          if (msg.type === "pong") {
+            if (this._pongTimer) {
+              window.clearTimeout(this._pongTimer);
+              this._pongTimer = null;
+            }
+            return;
+          }
+          if (msg.type === "kicked") {
+            this._kicked = true;
+            this._stopHeartbeat();
+            const kickMsg = msg.message || "You were removed from this game by the host.";
+            if (!settled) {
+              failAttempt(kickMsg, { noRetry: true });
+            } else {
+              this.close();
+              this.onKicked?.(kickMsg);
+            }
+            return;
+          }
           if (msg.type === "joined" && !settled) {
             settled = true;
             cleanupTimers();
@@ -670,6 +881,15 @@ export class KahootRoomPlayer {
           }
           if (msg.type === "error" && !settled) {
             failAttempt(msg.message || "Could not join room.", { noRetry: true });
+            return;
+          }
+          if (msg.requestId && (msg.type === "submit_ack" || msg.type === "vote_ack" || msg.type === "action_ack" || msg.type === "mrwhite_guess_ack")) {
+            const resolver = this.pendingAcks.get(msg.requestId);
+            if (resolver) {
+              this.pendingAcks.delete(msg.requestId);
+              resolver(msg);
+            }
+            if (msg.room) this.onStateUpdate?.(msg.room);
             return;
           }
           if (msg.type === "search_results" && msg.requestId) {
@@ -688,16 +908,16 @@ export class KahootRoomPlayer {
         conn.on("close", () => {
           if (!settled) {
             failAttempt(`Room ${formatPinDisplay(pin)} closed or rejected the connection.`);
-          } else {
-            this.onDisconnect?.();
+          } else if (!this._closedIntentionally && !this._kicked && this.conn === conn) {
+            this._triggerAutoReconnect();
           }
         });
 
         conn.on("error", () => {
           if (!settled) {
             failAttempt(`Could not connect to room ${formatPinDisplay(pin)}.`);
-          } else {
-            this.onError?.("Connection interrupted.");
+          } else if (!this._closedIntentionally && !this._kicked && this.conn === conn) {
+            this._triggerAutoReconnect();
           }
         });
       });
@@ -712,6 +932,43 @@ export class KahootRoomPlayer {
         }
       });
     });
+  }
+
+  _sendPeerWithAck(payload, timeoutMs = 3500) {
+    if (!this.conn?.open) return Promise.resolve(null);
+    const reqId = `ack_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.pendingAcks.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      this.pendingAcks.set(reqId, (ackMsg) => {
+        window.clearTimeout(timer);
+        resolve(ackMsg);
+      });
+      try {
+        this.conn.send({ ...payload, requestId: reqId });
+      } catch {
+        window.clearTimeout(timer);
+        this.pendingAcks.delete(reqId);
+        resolve(null);
+      }
+    });
+  }
+
+  async _sendPeerReliably(payload) {
+    // 1) Try sending on current socket & wait for host ACK
+    if (this.conn?.open) {
+      const ack = await this._sendPeerWithAck(payload, 3500);
+      if (ack) return ack;
+    }
+    // 2) No ACK -> mobile socket probably died silently! Auto-reconnect once and resend!
+    const reconnected = await this._triggerAutoReconnect();
+    if (reconnected && this.conn?.open) {
+      const retryAck = await this._sendPeerWithAck(payload, 4000);
+      if (retryAck) return retryAck;
+    }
+    throw new Error("Connection paused — tap Reconnect to sync with the host.");
   }
 
   async _joinViaLocal(pin, { name, color, timeoutMs = 4000 }) {
@@ -744,6 +1001,15 @@ export class KahootRoomPlayer {
         const resp = await fetch(
           `./api/rooms/${encodeURIComponent(this.pin)}?role=player&playerId=${encodeURIComponent(this.playerId)}`
         );
+        if (resp.status === 403) {
+          const errData = await resp.json().catch(() => ({}));
+          if (errData.kicked) {
+            this._kicked = true;
+            this.close();
+            this.onKicked?.(errData.error || "You were removed from this game by the host.");
+            return;
+          }
+        }
         if (resp.ok) {
           const room = await resp.json();
           this.onStateUpdate?.(room);
@@ -777,9 +1043,13 @@ export class KahootRoomPlayer {
   }
 
   async submitSlips(slips) {
-    if (this.transport === "peerjs" && this.conn?.open) {
-      this.conn.send({ type: "submit", playerId: this.playerId, slips });
-      return;
+    if (this.transport === "peerjs") {
+      return this._sendPeerReliably({
+        type: "submit",
+        playerId: this.playerId,
+        playerName: this.playerName,
+        slips,
+      });
     }
     if (this.transport === "local") {
       const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/submit`, {
@@ -787,11 +1057,10 @@ export class KahootRoomPlayer {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ playerId: this.playerId, slips }),
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.room) this.onStateUpdate?.(data.room);
-      }
-      return;
+      if (!resp.ok) throw new Error("Could not sync songs with host.");
+      const data = await resp.json();
+      if (data.room) this.onStateUpdate?.(data.room);
+      return { count: data.room?.mySlips?.length ?? slips.length, room: data.room };
     }
     throw new Error("Disconnected from host. Tap Reconnect.");
   }
@@ -812,9 +1081,8 @@ export class KahootRoomPlayer {
             doubleDown: Boolean(payload?.doubleDown),
           };
 
-    if (this.transport === "peerjs" && this.conn?.open) {
-      this.conn.send({ type: "vote", voterId: this.playerId, ...data });
-      return;
+    if (this.transport === "peerjs") {
+      return this._sendPeerReliably({ type: "vote", voterId: this.playerId, ...data });
     }
     if (this.transport === "local") {
       const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/vote`, {
@@ -822,19 +1090,17 @@ export class KahootRoomPlayer {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ voterId: this.playerId, ...data }),
       });
-      if (resp.ok) {
-        const resJson = await resp.json();
-        if (resJson.room) this.onStateUpdate?.(resJson.room);
-      }
-      return;
+      if (!resp.ok) throw new Error("Could not send vote to host.");
+      const resJson = await resp.json();
+      if (resJson.room) this.onStateUpdate?.(resJson.room);
+      return resJson;
     }
     throw new Error("Disconnected from host. Tap Reconnect.");
   }
 
   async sendAction(action, payload = {}) {
-    if (this.transport === "peerjs" && this.conn?.open) {
-      this.conn.send({ type: "action", playerId: this.playerId, action, payload });
-      return;
+    if (this.transport === "peerjs") {
+      return this._sendPeerReliably({ type: "action", playerId: this.playerId, action, payload });
     }
     if (this.transport === "local") {
       const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/action`, {
@@ -842,11 +1108,10 @@ export class KahootRoomPlayer {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ playerId: this.playerId, action, payload }),
       });
-      if (resp.ok) {
-        const resJson = await resp.json();
-        if (resJson.room) this.onStateUpdate?.(resJson.room);
-      }
-      return;
+      if (!resp.ok) throw new Error("Could not send action to host.");
+      const resJson = await resp.json();
+      if (resJson.room) this.onStateUpdate?.(resJson.room);
+      return resJson;
     }
     throw new Error("Disconnected from host. Tap Reconnect.");
   }
@@ -854,9 +1119,8 @@ export class KahootRoomPlayer {
   async submitMrWhiteGuess(guessText) {
     const clean = String(guessText || "").trim().slice(0, 120);
     if (!clean) return;
-    if (this.transport === "peerjs" && this.conn?.open) {
-      this.conn.send({ type: "mrwhite_guess", playerId: this.playerId, guess: clean });
-      return;
+    if (this.transport === "peerjs") {
+      return this._sendPeerReliably({ type: "mrwhite_guess", playerId: this.playerId, guess: clean });
     }
     if (this.transport === "local") {
       const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/mrwhite_guess`, {
@@ -864,20 +1128,25 @@ export class KahootRoomPlayer {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ playerId: this.playerId, guess: clean }),
       });
-      if (resp.ok) {
-        const resJson = await resp.json();
-        if (resJson.room) this.onStateUpdate?.(resJson.room);
-      }
-      return;
+      if (!resp.ok) throw new Error("Could not send guess to host.");
+      const resJson = await resp.json();
+      if (resJson.room) this.onStateUpdate?.(resJson.room);
+      return resJson;
     }
     throw new Error("Disconnected from host. Tap Reconnect.");
   }
 
   close() {
+    this._closedIntentionally = true;
+    this._stopHeartbeat();
     if (this.localPollTimer) {
       window.clearInterval(this.localPollTimer);
       this.localPollTimer = null;
     }
+    for (const resolver of this.pendingAcks.values()) {
+      try { resolver(null); } catch {}
+    }
+    this.pendingAcks.clear();
     if (this.conn) {
       try { this.conn.close(); } catch {}
       this.conn = null;

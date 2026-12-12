@@ -3052,3 +3052,21 @@ p:last-child {
   0% { opacity: 0.95; transform: translate(0, 0) scale(0.5); }
   100% { opacity: 0; transform: translate(var(--bx, 0), var(--by, 0)) scale(1.25); }
 }
+
+.phone-sync-line {
+  margin-top: 8px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.phone-sync-line.is-synced {
+  color: var(--accent);
+}
+
+.phone-sync-line.is-pending {
+  color: #f5b82e;
+}
