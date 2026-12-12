@@ -7,6 +7,30 @@
 
 const PEER_PREFIX = "songpot-kahoot-";
 
+const ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun2.l.google.com:19302" },
+  { urls: "stun:stun3.l.google.com:19302" },
+  { urls: "stun:stun4.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+  { urls: "stun:global.stun.twilio.com:3478" },
+];
+
+const PEER_CONFIG = {
+  iceServers: ICE_SERVERS,
+  iceCandidatePoolSize: 4,
+};
+
+function isLikelyLocalHost() {
+  const host = String(window.location.hostname || "").toLowerCase();
+  if (!host || host === "localhost" || host === "127.0.0.1" || host.endsWith(".local")) return true;
+  if (/^10\.\d+\.\d+\.\d+$/.test(host)) return true;
+  if (/^192\.168\.\d+\.\d+$/.test(host)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(host)) return true;
+  return false;
+}
+
 export function normalizePin(raw) {
   return String(raw || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase().slice(0, 8);
 }
@@ -60,8 +84,15 @@ export class KahootRoomHost {
     this.pin = "";
     this.peer = null;
     this.transport = "idle"; // idle | peerjs | local
+    this.signalingConnected = false;
     this.connections = new Map(); // conn.peer -> { conn, playerId }
     this.localPollTimer = null;
+    this._broadcastTimer = null;
+    this._reconnectTimer = null;
+    this._keepaliveTimer = null;
+    this._reconnectAttempt = 0;
+    this._onOnline = null;
+    this._onVisibility = null;
     this.onPlayerJoin = onPlayerJoin;
     this.onPlayerSubmit = onPlayerSubmit;
     this.onPlayerVote = onPlayerVote;
@@ -115,12 +146,7 @@ export class KahootRoomHost {
 
       const peer = new window.Peer(peerId, {
         debug: 0,
-        config: {
-          iceServers: [
-            { urls: "stun:stun.l.google.com:19302" },
-            { urls: "stun:stun1.l.google.com:19302" },
-          ],
-        },
+        config: PEER_CONFIG,
       });
 
       const timer = window.setTimeout(() => {
@@ -129,13 +155,15 @@ export class KahootRoomHost {
           try { peer.destroy(); } catch {}
           reject(new Error("Timed out opening Kahoot room."));
         }
-      }, 7000);
+      }, 9000);
 
       peer.on("open", () => {
         if (settled) return;
         settled = true;
         window.clearTimeout(timer);
         this.peer = peer;
+        this.signalingConnected = true;
+        this._reconnectAttempt = 0;
         this._attachHostPeerEvents(peer);
         resolve(pin);
       });
@@ -152,6 +180,66 @@ export class KahootRoomHost {
         }
       });
     });
+  }
+
+  _safeSend(conn, payload) {
+    if (!conn) return;
+    if (conn.open) {
+      try {
+        conn.send(payload);
+      } catch {
+        // Ignore closed socket
+      }
+      return;
+    }
+    try {
+      conn.once("open", () => {
+        try {
+          conn.send(payload);
+        } catch {
+          // Ignore closed socket
+        }
+      });
+    } catch {
+      // Ignore
+    }
+  }
+
+  _scheduleSignalingReconnect(immediate = false) {
+    if (!this.peer || this.peer.destroyed) return;
+    if (!this.peer.disconnected) {
+      this.signalingConnected = true;
+      this._reconnectAttempt = 0;
+      return;
+    }
+    if (this._reconnectTimer) return;
+    const delay = immediate ? 150 : Math.min(10000, 1000 * Math.pow(2, Math.min(4, this._reconnectAttempt)));
+    this._reconnectAttempt += 1;
+    this._reconnectTimer = window.setTimeout(() => {
+      this._reconnectTimer = null;
+      if (!this.peer || this.peer.destroyed || !this.peer.disconnected) return;
+      try {
+        this.peer.reconnect();
+      } catch {
+        this._scheduleSignalingReconnect(false);
+      }
+    }, delay);
+  }
+
+  reconnectSignaling() {
+    if (this._reconnectTimer) {
+      window.clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    if (!this.peer || this.peer.destroyed) return;
+    if (this.peer.disconnected) {
+      this._reconnectAttempt = 0;
+      try {
+        this.peer.reconnect();
+      } catch {
+        this._scheduleSignalingReconnect(false);
+      }
+    }
   }
 
   _attachHostPeerEvents(peer) {
@@ -172,19 +260,58 @@ export class KahootRoomHost {
       });
     });
 
+    peer.on("open", () => {
+      if (this._reconnectTimer) {
+        window.clearTimeout(this._reconnectTimer);
+        this._reconnectTimer = null;
+      }
+      this._reconnectAttempt = 0;
+      this.signalingConnected = true;
+      this.onStatusChange?.({ transport: "peerjs", connected: true, pin: this.pin });
+    });
+
     peer.on("disconnected", () => {
+      this.signalingConnected = false;
       this.onStatusChange?.({ transport: "peerjs", connected: false, pin: this.pin });
-      try {
-        peer.reconnect();
-      } catch {
-        // Ignore
+      this._scheduleSignalingReconnect(false);
+    });
+
+    peer.on("error", (err) => {
+      const type = err?.type || "";
+      if (type === "network" || type === "server-error" || type === "socket-error" || type === "socket-closed") {
+        this.signalingConnected = false;
+        this.onStatusChange?.({ transport: "peerjs", connected: false, pin: this.pin });
+        this._scheduleSignalingReconnect(false);
       }
     });
+
+    // Periodic signaling keepalive check (PeerJS cloud drops idle websockets silently)
+    if (this._keepaliveTimer) window.clearInterval(this._keepaliveTimer);
+    this._keepaliveTimer = window.setInterval(() => {
+      if (!this.peer || this.peer.destroyed) return;
+      if (this.peer.disconnected) {
+        this.signalingConnected = false;
+        this.onStatusChange?.({ transport: "peerjs", connected: false, pin: this.pin });
+        this._scheduleSignalingReconnect(false);
+      }
+    }, 10000);
+
+    this._onOnline = () => this._scheduleSignalingReconnect(true);
+    this._onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        this._scheduleSignalingReconnect(true);
+      }
+    };
+    window.addEventListener("online", this._onOnline);
+    document.addEventListener("visibilitychange", this._onVisibility);
   }
 
   _handleIncomingMessage(conn, msg) {
-    const entry = this.connections.get(conn.peer);
-    if (!entry) return;
+    let entry = this.connections.get(conn.peer);
+    if (!entry) {
+      entry = { conn, playerId: null };
+      this.connections.set(conn.peer, entry);
+    }
 
     if (msg.type === "join") {
       const player = this.onPlayerJoin?.({
@@ -193,20 +320,27 @@ export class KahootRoomHost {
         playerId: msg.playerId || "",
       });
       if (!player) {
-        conn.send({ type: "error", message: "Enter a valid player name." });
+        this._safeSend(conn, { type: "error", message: "Enter a valid player name." });
         return;
+      }
+      // Clean up any stale previous socket for the same playerId
+      for (const [peerKey, other] of this.connections.entries()) {
+        if (peerKey !== conn.peer && other.playerId === player.id) {
+          this.connections.delete(peerKey);
+          try { other.conn.close(); } catch {}
+        }
       }
       entry.playerId = player.id;
       const roomView = this.buildPlayerView(player.id);
-      conn.send({ type: "joined", player, room: roomView });
-      this.broadcastState();
+      this._safeSend(conn, { type: "joined", player, room: roomView });
+      this._scheduleBroadcast();
       return;
     }
 
     if (msg.type === "submit" && msg.playerId) {
       entry.playerId = msg.playerId;
       this.onPlayerSubmit?.(msg.playerId, Array.isArray(msg.slips) ? msg.slips : []);
-      this.broadcastState();
+      this._scheduleBroadcast();
       return;
     }
 
@@ -223,21 +357,21 @@ export class KahootRoomHost {
         entryId: String(msg.entryId || "").slice(0, 64),
         doubleDown: Boolean(msg.doubleDown),
       });
-      this.broadcastState();
+      this._scheduleBroadcast();
       return;
     }
 
     if (msg.type === "action" && msg.playerId) {
       entry.playerId = msg.playerId;
       this.onPlayerAction?.(msg.playerId, String(msg.action || ""), msg.payload || {});
-      this.broadcastState();
+      this._scheduleBroadcast();
       return;
     }
 
     if (msg.type === "mrwhite_guess" && msg.playerId) {
       entry.playerId = msg.playerId;
       this.onMrWhiteGuess?.(msg.playerId, String(msg.guess || "").slice(0, 120));
-      this.broadcastState();
+      this._scheduleBroadcast();
       return;
     }
 
@@ -246,24 +380,32 @@ export class KahootRoomHost {
       const q = String(msg.query || "").trim().slice(0, 140);
       Promise.resolve(this.onPlayerSearch ? this.onPlayerSearch(q) : null)
         .then((tracks) => {
-          if (conn.open) {
-            conn.send({ type: "search_results", requestId: reqId, tracks: Array.isArray(tracks) ? tracks : null });
-          }
+          this._safeSend(conn, { type: "search_results", requestId: reqId, tracks: Array.isArray(tracks) ? tracks : null });
         })
         .catch(() => {
-          if (conn.open) {
-            conn.send({ type: "search_results", requestId: reqId, tracks: null });
-          }
+          this._safeSend(conn, { type: "search_results", requestId: reqId, tracks: null });
         });
       return;
     }
 
     if (msg.type === "ping") {
-      conn.send({ type: "pong" });
+      this._safeSend(conn, { type: "pong" });
     }
   }
 
+  _scheduleBroadcast() {
+    if (this._broadcastTimer) return;
+    this._broadcastTimer = window.setTimeout(() => {
+      this._broadcastTimer = null;
+      this.broadcastState();
+    }, 60);
+  }
+
   broadcastState() {
+    if (this._broadcastTimer) {
+      window.clearTimeout(this._broadcastTimer);
+      this._broadcastTimer = null;
+    }
     for (const { conn, playerId } of this.connections.values()) {
       if (!conn.open || !playerId) continue;
       try {
@@ -321,32 +463,30 @@ export class KahootRoomHost {
     }
   }
 
-  async submitMrWhiteGuess(guessText) {
-    const clean = String(guessText || "").trim().slice(0, 120);
-    if (!clean) return;
-    if (this.transport === "peerjs" && this.conn?.open) {
-      this.conn.send({ type: "mrwhite_guess", playerId: this.playerId, guess: clean });
-      return;
-    }
-    if (this.transport === "local") {
-      const resp = await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/mrwhite_guess`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ playerId: this.playerId, guess: clean }),
-      });
-      if (resp.ok) {
-        const resJson = await resp.json();
-        if (resJson.room) this.onStateUpdate?.(resJson.room);
-      }
-      return;
-    }
-    throw new Error("Disconnected from host. Tap Reconnect.");
-  }
-
   close() {
     if (this.localPollTimer) {
       window.clearInterval(this.localPollTimer);
       this.localPollTimer = null;
+    }
+    if (this._broadcastTimer) {
+      window.clearTimeout(this._broadcastTimer);
+      this._broadcastTimer = null;
+    }
+    if (this._reconnectTimer) {
+      window.clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    if (this._keepaliveTimer) {
+      window.clearInterval(this._keepaliveTimer);
+      this._keepaliveTimer = null;
+    }
+    if (this._onOnline) {
+      window.removeEventListener("online", this._onOnline);
+      this._onOnline = null;
+    }
+    if (this._onVisibility) {
+      document.removeEventListener("visibilitychange", this._onVisibility);
+      this._onVisibility = null;
     }
     for (const { conn } of this.connections.values()) {
       try { conn.close(); } catch {}
@@ -356,6 +496,7 @@ export class KahootRoomHost {
       try { this.peer.destroy(); } catch {}
       this.peer = null;
     }
+    this.signalingConnected = false;
     this.transport = "idle";
   }
 }
@@ -364,7 +505,7 @@ export class KahootRoomHost {
  * Phone / Player side of a Kahoot-style PIN room.
  */
 export class KahootRoomPlayer {
-  constructor({ onStateUpdate, onDisconnect, onError }) {
+  constructor({ onStateUpdate, onDisconnect, onError, onProgress }) {
     this.pin = "";
     this.peer = null;
     this.conn = null;
@@ -375,6 +516,7 @@ export class KahootRoomPlayer {
     this.onStateUpdate = onStateUpdate;
     this.onDisconnect = onDisconnect;
     this.onError = onError;
+    this.onProgress = onProgress;
   }
 
   async join(rawPin, { name, color, existingPlayerId = "" }) {
@@ -384,77 +526,150 @@ export class KahootRoomPlayer {
     if (!String(name || "").trim()) throw new Error("Enter your name first.");
     this.pin = pin;
 
-    // 1) Try PeerJS direct connection to Host
-    if (typeof window.Peer === "function") {
+    // 1) Fast LAN path: if served directly from local server.py, join immediately (<50ms, immune to NAT/WebRTC issues)
+    if (isLikelyLocalHost()) {
       try {
-        const result = await this._joinViaPeer(pin, { name, color, existingPlayerId });
-        this.transport = "peerjs";
-        this.playerId = result.player.id;
-        return result;
-      } catch (peerErr) {
-        // Fall through to local server.py check before failing
-        try {
-          const localRes = await this._joinViaLocal(pin, { name, color });
-          this.transport = "local";
-          this.playerId = localRes.player.id;
-          this._startLocalPolling();
-          return localRes;
-        } catch {
-          throw peerErr;
-        }
+        this.onProgress?.("Connecting to local lobby...");
+        const localRes = await this._joinViaLocal(pin, { name, color, timeoutMs: 2000 });
+        this.transport = "local";
+        this.playerId = localRes.player.id;
+        this._startLocalPolling();
+        return localRes;
+      } catch {
+        // Fall through to PeerJS if room isn't on local server
       }
     }
 
-    // 2) Fallback: local server.py
-    const localRes = await this._joinViaLocal(pin, { name, color });
+    // 2) Try PeerJS direct connection to Host with automatic jittered retry
+    if (typeof window.Peer === "function") {
+      let lastPeerErr = null;
+      const maxAttempts = 2;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          if (attempt > 1) {
+            this.onProgress?.("Retrying connection...");
+            const jitterMs = 650 + Math.floor(Math.random() * 650);
+            await new Promise((r) => window.setTimeout(r, jitterMs));
+          } else {
+            this.onProgress?.("Connecting to lobby...");
+          }
+          const result = await this._joinViaPeer(pin, { name, color, existingPlayerId, attempt });
+          this.transport = "peerjs";
+          this.playerId = result.player.id;
+          return result;
+        } catch (peerErr) {
+          lastPeerErr = peerErr;
+          // Don't retry explicit validation errors from the host
+          if (peerErr?.noRetry) break;
+        }
+      }
+
+      // Fall through to local server.py check before failing
+      try {
+        const localRes = await this._joinViaLocal(pin, { name, color, timeoutMs: 2500 });
+        this.transport = "local";
+        this.playerId = localRes.player.id;
+        this._startLocalPolling();
+        return localRes;
+      } catch {
+        throw lastPeerErr;
+      }
+    }
+
+    // 3) Fallback: local server.py
+    const localRes = await this._joinViaLocal(pin, { name, color, timeoutMs: 4000 });
     this.transport = "local";
     this.playerId = localRes.player.id;
     this._startLocalPolling();
     return localRes;
   }
 
-  _joinViaPeer(pin, { name, color, existingPlayerId }) {
+  _joinViaPeer(pin, { name, color, existingPlayerId, attempt = 1 }) {
     return new Promise((resolve, reject) => {
       let settled = false;
+      let stage = "signaling"; // signaling | connecting | handshaking
+      let joinResendTimer = null;
+
       const peer = new window.Peer({
         debug: 0,
-        config: {
-          iceServers: [
-            { urls: "stun:stun.l.google.com:19302" },
-            { urls: "stun:stun1.l.google.com:19302" },
-          ],
-        },
+        config: PEER_CONFIG,
       });
 
-      const timer = window.setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try { peer.destroy(); } catch {}
-          reject(new Error(`Could not find room PIN ${formatPinDisplay(pin)}. Check the PIN on the host screen.`));
+      const cleanupTimers = () => {
+        window.clearTimeout(timer);
+        if (joinResendTimer) {
+          window.clearInterval(joinResendTimer);
+          joinResendTimer = null;
         }
-      }, 9000);
+      };
+
+      const failAttempt = (message, { noRetry = false } = {}) => {
+        if (settled) return;
+        settled = true;
+        cleanupTimers();
+        try { peer.destroy(); } catch {}
+        const err = new Error(message);
+        err.noRetry = noRetry;
+        reject(err);
+      };
+
+      const timeoutMs = attempt === 1 ? 10000 : 12000;
+      const timer = window.setTimeout(() => {
+        if (stage === "signaling") {
+          failAttempt("Could not reach the lobby server. Check your internet connection and try again.");
+        } else if (stage === "connecting") {
+          failAttempt(
+            `Found room ${formatPinDisplay(pin)}, but this network blocked direct connection. Try switching between Wi-Fi and mobile data, or tap Enter again.`
+          );
+        } else {
+          failAttempt(`Room ${formatPinDisplay(pin)} took too long to respond. Tap Enter to try again.`);
+        }
+      }, timeoutMs);
 
       peer.on("open", () => {
+        if (settled) return;
+        stage = "connecting";
+        this.onProgress?.(attempt > 1 ? "Retrying direct link..." : "Joining room...");
         const conn = peer.connect(`${PEER_PREFIX}${pin}`, { reliable: true });
         this.peer = peer;
         this.conn = conn;
 
+        const sendJoinPayload = () => {
+          if (!conn.open || settled) return;
+          try {
+            conn.send({ type: "join", name, color, playerId: existingPlayerId });
+          } catch {
+            // Ignore transient send failure
+          }
+        };
+
         conn.on("open", () => {
-          conn.send({ type: "join", name, color, playerId: existingPlayerId });
+          if (settled) return;
+          stage = "handshaking";
+          this.onProgress?.("Entering lobby...");
+          sendJoinPayload();
+          joinResendTimer = window.setInterval(() => {
+            if (settled || !conn.open) {
+              if (joinResendTimer) {
+                window.clearInterval(joinResendTimer);
+                joinResendTimer = null;
+              }
+              return;
+            }
+            sendJoinPayload();
+          }, 1400);
         });
 
         conn.on("data", (msg) => {
           if (!msg || typeof msg !== "object") return;
           if (msg.type === "joined" && !settled) {
             settled = true;
-            window.clearTimeout(timer);
+            cleanupTimers();
             resolve({ player: msg.player, room: msg.room });
             return;
           }
           if (msg.type === "error" && !settled) {
-            settled = true;
-            window.clearTimeout(timer);
-            reject(new Error(msg.message || "Could not join room."));
+            failAttempt(msg.message || "Could not join room.", { noRetry: true });
             return;
           }
           if (msg.type === "search_results" && msg.requestId) {
@@ -472,9 +687,7 @@ export class KahootRoomPlayer {
 
         conn.on("close", () => {
           if (!settled) {
-            settled = true;
-            window.clearTimeout(timer);
-            reject(new Error(`Room ${formatPinDisplay(pin)} closed.`));
+            failAttempt(`Room ${formatPinDisplay(pin)} closed or rejected the connection.`);
           } else {
             this.onDisconnect?.();
           }
@@ -482,9 +695,7 @@ export class KahootRoomPlayer {
 
         conn.on("error", () => {
           if (!settled) {
-            settled = true;
-            window.clearTimeout(timer);
-            reject(new Error(`Could not connect to room ${formatPinDisplay(pin)}.`));
+            failAttempt(`Could not connect to room ${formatPinDisplay(pin)}.`);
           } else {
             this.onError?.("Connection interrupted.");
           }
@@ -493,28 +704,36 @@ export class KahootRoomPlayer {
 
       peer.on("error", (err) => {
         if (!settled) {
-          settled = true;
-          window.clearTimeout(timer);
-          try { peer.destroy(); } catch {}
           const msg =
             err?.type === "peer-unavailable"
               ? `Room PIN ${formatPinDisplay(pin)} was not found. Double-check the PIN on the host screen.`
-              : "Could not reach the host room. Check your internet connection.";
-          reject(new Error(msg));
+              : "Could not reach the host room. Check your internet connection and try again.";
+          failAttempt(msg);
         }
       });
     });
   }
 
-  async _joinViaLocal(pin, { name, color }) {
-    const resp = await fetch(`./api/rooms/${encodeURIComponent(pin)}/join`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, color }),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(data.error || `Room ${formatPinDisplay(pin)} not found.`);
-    return data;
+  async _joinViaLocal(pin, { name, color, timeoutMs = 4000 }) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const resp = await fetch(`./api/rooms/${encodeURIComponent(pin)}/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, color }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const contentType = resp.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        throw new Error("Local room server not available.");
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `Room ${formatPinDisplay(pin)} not found.`);
+      return data;
+    } finally {
+      if (timer) window.clearTimeout(timer);
+    }
   }
 
   _startLocalPolling() {

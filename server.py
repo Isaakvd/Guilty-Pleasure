@@ -597,6 +597,7 @@ def build_player_view(room, player_id):
             "roundNumber": current_round.get("roundNumber"),
             "totalRounds": current_round.get("totalRounds"),
             "subPhase": current_round.get("subPhase", "playing"),
+            "revealStage": current_round.get("revealStage", "standings"),
             "listenIndex": current_round.get("listenIndex", 0),
             "slipDrawn": bool(current_round.get("slipDrawn", True)),
             "revealed": revealed,

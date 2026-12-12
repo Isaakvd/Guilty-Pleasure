@@ -89,6 +89,28 @@ export function playVoteLock() {
   osc.stop(now + 0.09);
 }
 
+export function playRevealSuspense() {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  // Crisp rising anticipation pulse leading into the reveal chord
+  const hits = [0, 0.16, 0.3, 0.43, 0.54, 0.64, 0.72];
+  hits.forEach((offset, idx) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "triangle";
+    const freq = 220 + idx * 34;
+    const t = now + offset;
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(freq * 1.12, t + 0.08);
+    gain.gain.setValueAtTime(0.035 + idx * 0.005, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.1);
+  });
+}
+
 export function playRevealChord() {
   const ctx = getCtx();
   if (!ctx) return;

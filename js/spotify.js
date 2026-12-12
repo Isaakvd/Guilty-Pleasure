@@ -312,13 +312,9 @@ export async function handleSpotifyCallbackIfPresent() {
   return { handled: true, ...res };
 }
 
-export async function getValidAccessToken() {
-  const token = getStoredToken();
-  if (!token) return null;
-  if (Date.now() < token.expiresAt) return token.accessToken;
-
+async function refreshSpotifyAccessToken(token) {
   const clientId = getSavedClientId();
-  if (!token.refreshToken || !clientId) {
+  if (!token?.refreshToken || !clientId) {
     clearSpotifySession();
     return null;
   }
@@ -346,7 +342,14 @@ export async function getValidAccessToken() {
   }
 }
 
-async function spotifyFetch(path, options = {}) {
+export async function getValidAccessToken({ forceRefresh = false } = {}) {
+  const token = getStoredToken();
+  if (!token) return null;
+  if (!forceRefresh && Date.now() < token.expiresAt) return token.accessToken;
+  return refreshSpotifyAccessToken(token);
+}
+
+async function spotifyFetch(path, options = {}, { retryOn401 = true } = {}) {
   const token = await getValidAccessToken();
   if (!token) {
     throw new Error("Spotify is not connected.");
@@ -360,6 +363,13 @@ async function spotifyFetch(path, options = {}) {
       ...(options.headers || {}),
     },
   });
+
+  if (resp.status === 401 && retryOn401) {
+    const refreshed = await getValidAccessToken({ forceRefresh: true });
+    if (refreshed) {
+      return spotifyFetch(path, options, { retryOn401: false });
+    }
+  }
 
   if (resp.status === 204) return null;
 
@@ -375,6 +385,7 @@ async function spotifyFetch(path, options = {}) {
     const msg = json?.error?.message || `Spotify API error (${resp.status})`;
     const err = new Error(msg);
     err.status = resp.status;
+    err.reason = json?.error?.reason || "";
     throw err;
   }
   return json;
@@ -416,12 +427,58 @@ export async function getSpotifyDevices() {
   return data?.devices || [];
 }
 
-export async function playOnSpotifyDevice(spotifyUri, deviceId = "") {
-  const query = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : "";
-  await spotifyFetch(`/me/player/play${query}`, {
+export async function transferSpotifyPlayback(deviceId, play = false) {
+  if (!deviceId) return;
+  await spotifyFetch("/me/player", {
     method: "PUT",
-    body: JSON.stringify({ uris: [spotifyUri] }),
+    body: JSON.stringify({ device_ids: [deviceId], play: Boolean(play) }),
   });
+}
+
+export async function playOnSpotifyDevice(spotifyUri, deviceId = "") {
+  const tryPlay = async (targetId) => {
+    const query = targetId ? `?device_id=${encodeURIComponent(targetId)}` : "";
+    await spotifyFetch(`/me/player/play${query}`, {
+      method: "PUT",
+      body: JSON.stringify({ uris: [spotifyUri] }),
+    });
+  };
+
+  try {
+    await tryPlay(deviceId);
+    return { deviceId, deviceName: "" };
+  } catch (err) {
+    // Spotify Premium required cannot be recovered by device transfer
+    if (err?.reason === "PREMIUM_REQUIRED") {
+      throw err;
+    }
+    // Recover from idle / stale / not-yet-active Spotify Connect devices
+    if (err?.status === 404 || err?.status === 403 || err?.status === 502 || err?.status === 503) {
+      const devices = await getSpotifyDevices().catch(() => []);
+      const target =
+        (deviceId && devices.find((d) => d.id === deviceId && !d.is_restricted)) ||
+        devices.find((d) => d.is_active && !d.is_restricted) ||
+        devices.find((d) => !d.is_restricted) ||
+        devices[0] ||
+        null;
+
+      if (!target) {
+        const noDevErr = new Error("No active Spotify app found. Open Spotify on your laptop, phone, or speaker.");
+        noDevErr.code = "NO_ACTIVE_DEVICE";
+        throw noDevErr;
+      }
+
+      try {
+        await transferSpotifyPlayback(target.id, false);
+        await new Promise((r) => window.setTimeout(r, 350));
+      } catch {
+        // Proceed to direct play attempt even if transfer returns 202/404
+      }
+      await tryPlay(target.id);
+      return { deviceId: target.id, deviceName: target.name || "" };
+    }
+    throw err;
+  }
 }
 
 export async function pauseOnSpotifyDevice(deviceId = "") {
@@ -672,10 +729,39 @@ export async function resolveSlipSpotifyTrack(slip) {
       previewUrl: slip.previewUrl || "",
     };
   }
-  const results = await searchSpotifyTracks(`${slip.title} ${slip.artist}`);
-  if (results.length > 0 && results[0].spotifyUri) {
-    return results[0];
+
+  const rawQuery = `${slip.title || ""} ${slip.artist || ""}`.trim();
+  if (rawQuery) {
+    const results = await searchSpotifyTracks(rawQuery);
+    if (results.length > 0 && results[0].spotifyUri) {
+      return results[0];
+    }
   }
+
+  // Retry with cleaned title (strips "(Remastered 2011)", "[Radio Edit]", "feat. ...") + primary artist
+  const cleanTitle = stripRemasterSuffix(slip.title) || slip.title || "";
+  const primaryArtist = String(slip.artist || "").split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
+  const cleanQuery = `${cleanTitle} ${primaryArtist}`.trim();
+  if (cleanQuery && cleanQuery.toLowerCase() !== rawQuery.toLowerCase()) {
+    const cleanedResults = await searchSpotifyTracks(cleanQuery);
+    if (cleanedResults.length > 0 && cleanedResults[0].spotifyUri) {
+      return cleanedResults[0];
+    }
+  }
+
+  // Final fallback: title-only search matched against primary artist if possible
+  if (cleanTitle && cleanTitle.toLowerCase() !== cleanQuery.toLowerCase()) {
+    const titleResults = await searchSpotifyTracks(cleanTitle);
+    if (titleResults.length > 0) {
+      const normArtist = normalizeMatchText(primaryArtist);
+      const artistHit = normArtist
+        ? titleResults.find((t) => normalizeMatchText(t.artist).includes(normArtist))
+        : null;
+      const picked = artistHit || titleResults[0];
+      if (picked?.spotifyUri) return picked;
+    }
+  }
+
   return null;
 }
 

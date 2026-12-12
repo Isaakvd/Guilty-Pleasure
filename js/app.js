@@ -134,6 +134,7 @@ import {
   isMuted,
   playPaperDraw,
   playRevealChord,
+  playRevealSuspense,
   playSlipDrop,
   playTimerEnd,
   playVoteLock,
@@ -185,6 +186,10 @@ const runtime = {
   spotifyPlaylistsError: "",
   selectedDeviceId: "",
   spotifyPlaying: false,
+  spotifyPlaybackState: "idle", // idle | starting | playing | fallback
+  spotifyPlaybackSlipId: "",
+  spotifyPlaybackError: "",
+  playSeq: 0,
   spotifyAuthBusy: false,
   addingSlipToPlaylist: false,
   searchResults: [],
@@ -232,12 +237,22 @@ const runtime = {
   lobbyScreen: "join",
   roomOpening: false,
   roomTransport: "",
+  roomSignalingConnected: true,
   roomHost: null,
   localHostPollTimer: null,
+  cachedQrUrl: "",
+  cachedQrSvg: "",
+  // Two-stage round reveal state
+  revealStage: "standings", // suspense | spotlight | standings
+  revealRoundKey: "",
+  revealAutoPaused: false,
+  revealSuspenseTimer: null,
+  revealAutoTimer: null,
   // Phone / PIN player mode
   isPhoneClient: false,
   phoneRoomPin: "",
   phoneJoining: false,
+  phoneJoinStatus: "",
   phoneDisconnected: false,
   phonePlayerId: "",
   phonePlayerName: "",
@@ -301,6 +316,17 @@ window.addEventListener("beforeunload", (e) => {
   e.preventDefault();
   e.returnValue = "A Guilty Tracker game is in progress. Are you sure you want to leave?";
 });
+
+function clearRevealTimers() {
+  if (runtime.revealSuspenseTimer) {
+    window.clearTimeout(runtime.revealSuspenseTimer);
+    runtime.revealSuspenseTimer = null;
+  }
+  if (runtime.revealAutoTimer) {
+    window.clearTimeout(runtime.revealAutoTimer);
+    runtime.revealAutoTimer = null;
+  }
+}
 
 function stopPreviewAudio() {
   if (runtime.previewAudioEl) {
@@ -566,11 +592,16 @@ async function refreshSpotifyPlaylists() {
 
 async function autoPlayAndTrackSlip(slip) {
   if (!slip) return;
+  const seq = ++runtime.playSeq;
+  const slipKey = slip.id || slip.title || "";
   stopPreviewAudio();
   runtime.spotifyPlaying = false;
+  runtime.spotifyPlaybackSlipId = slipKey;
+  runtime.spotifyPlaybackError = "";
 
   // YouTube tracks auto-play via their embedded YouTube player; pause Spotify so audio never overlaps
   if (slip.youtubeId) {
+    runtime.spotifyPlaybackState = "idle";
     if (runtime.spotifyConnected) {
       pauseOnSpotifyDevice(runtime.selectedDeviceId).catch(() => {});
     }
@@ -588,8 +619,11 @@ async function autoPlayAndTrackSlip(slip) {
   }
 
   if (runtime.spotifyConnected) {
+    runtime.spotifyPlaybackState = "starting";
+    render();
     try {
       const resolved = await resolveSlipSpotifyTrack(slip);
+      if (seq !== runtime.playSeq) return;
       if (resolved?.spotifyUri) {
         slip.spotifyUri = resolved.spotifyUri;
         if (resolved.spotifyId) slip.spotifyId = resolved.spotifyId;
@@ -600,20 +634,40 @@ async function autoPlayAndTrackSlip(slip) {
         saveGameState(state);
 
         await refreshSpotifyDevices();
-        await playOnSpotifyDevice(resolved.spotifyUri, runtime.selectedDeviceId);
+        if (seq !== runtime.playSeq) return;
+        const playRes = await playOnSpotifyDevice(resolved.spotifyUri, runtime.selectedDeviceId);
+        if (seq !== runtime.playSeq) return;
+        if (playRes?.deviceId) runtime.selectedDeviceId = playRes.deviceId;
+        stopPreviewAudio();
         runtime.spotifyPlaying = true;
+        runtime.spotifyPlaybackState = "playing";
+        runtime.spotifyPlaybackError = "";
         render();
         return;
       }
-    } catch {
-      // Fall through to instant audio preview
+      runtime.spotifyPlaybackError = `Couldn't match "${slip.title}" on Spotify — playing 30s preview instead.`;
+    } catch (err) {
+      if (seq !== runtime.playSeq) return;
+      if (err?.reason === "PREMIUM_REQUIRED") {
+        runtime.spotifyPlaybackError = "Spotify Premium is required for full remote playback. Playing 30s browser preview instead.";
+      } else if (err?.code === "NO_ACTIVE_DEVICE" || err?.status === 404) {
+        runtime.spotifyPlaybackError = "No active Spotify app found — open Spotify on your speaker or laptop, then click 'Play on Spotify' for the full song.";
+      } else {
+        runtime.spotifyPlaybackError = `Spotify speaker didn't respond (${err?.message || "try again"}). Playing 30s preview — click 'Play on Spotify' for the full song.`;
+      }
+      showToast(runtime.spotifyPlaybackError, "error");
     }
+    runtime.spotifyPlaybackState = "fallback";
+    render();
+  } else {
+    runtime.spotifyPlaybackState = "fallback";
   }
 
   let previewUrl = slip.previewUrl;
   if (!previewUrl || !slip.releaseYear) {
     try {
       const matches = await searchFallbackCatalog(`${slip.title} ${slip.artist}`);
+      if (seq !== runtime.playSeq) return;
       if (matches.length > 0) {
         if (!slip.previewUrl && matches[0].previewUrl) {
           slip.previewUrl = matches[0].previewUrl;
@@ -629,14 +683,24 @@ async function autoPlayAndTrackSlip(slip) {
     }
   }
 
+  if (seq !== runtime.playSeq) return;
   if (previewUrl) {
-    startPreviewAudio(slip.id || slip.title, previewUrl);
+    startPreviewAudio(slipKey, previewUrl);
   }
 }
 
 function startPreviewAudio(slipKey, url) {
-  stopPreviewAudio();
   const existingEl = document.getElementById("stage-preview-audio");
+  if (
+    runtime.previewPlayingSlipId === slipKey &&
+    existingEl &&
+    existingEl.src === url &&
+    !existingEl.paused
+  ) {
+    runtime.previewAudioEl = existingEl;
+    return;
+  }
+  stopPreviewAudio();
   const audio = existingEl || new Audio(url);
   if (existingEl && existingEl.src !== url) existingEl.src = url;
   runtime.previewAudioEl = audio;
@@ -873,6 +937,7 @@ dom.btnBrandHome.addEventListener("click", () => {
     return;
   }
   if (window.confirm("Are you sure you want to leave the current game and choose another mode?")) {
+    clearRevealTimers();
     stopPreviewAudio();
     closeHostRoom();
     resetForRematch(state);
@@ -894,6 +959,7 @@ dom.btnResetGame.addEventListener("click", () => {
     return;
   }
   if (window.confirm("Are you sure you want to end this game and pick a new mode?")) {
+    clearRevealTimers();
     stopPreviewAudio();
     closeHostRoom();
     clearSavedGameState();
@@ -1316,8 +1382,10 @@ function buildSanitizedPlayerView(playerId) {
       state.roundSubPhase === "reveal" ||
       state.roundSubPhase === "mrwhite_reveal" ||
       state.roundSubPhase === "showdown_reveal";
-    const showSongs = revealed && (matchOver || !isClassicMrw);
-    const latest = revealed ? state.roundHistory[state.roundHistory.length - 1] : null;
+    const revealStage = state.roundSubPhase === "reveal" ? runtime.revealStage || "standings" : "standings";
+    const revealVisible = revealed && !(state.roundSubPhase === "reveal" && revealStage === "suspense");
+    const showSongs = revealVisible && (matchOver || !isClassicMrw);
+    const latest = revealVisible ? state.roundHistory[state.roundHistory.length - 1] : null;
     const myEntry = latest?.voteBreakdown?.find((v) => v.voterId === playerId) || null;
     const accused = mrw.accusedId ? getPlayerById(state, mrw.accusedId) : null;
     const mrWhitePlayer = mrw.mrWhiteId ? getPlayerById(state, mrw.mrWhiteId) : null;
@@ -1333,14 +1401,15 @@ function buildSanitizedPlayerView(playerId) {
       totalRounds: state.potOrder.length,
       listenIndex: mrw.listenIndex || 0,
       subPhase: state.roundSubPhase,
+      revealStage,
       slipDrawn: true,
       revealed,
       isMySong: Boolean(slip?.playerId && slip.playerId === playerId),
-      ownerId: slip?.playerId && (revealed || state.roundSubPhase === "mrwhite_listen") ? slip.playerId : null,
-      ownerName: owner && (revealed || state.roundSubPhase === "mrwhite_listen") ? owner.name : null,
-      releaseYear: revealed ? slip?.releaseYear || null : null,
-      albumReleaseYear: revealed ? slip?.albumReleaseYear || null : null,
-      originalYearFixed: revealed ? Boolean(slip?.originalYearFixed) : false,
+      ownerId: slip?.playerId && (revealVisible || state.roundSubPhase === "mrwhite_listen") ? slip.playerId : null,
+      ownerName: owner && (revealVisible || state.roundSubPhase === "mrwhite_listen") ? owner.name : null,
+      releaseYear: revealVisible ? slip?.releaseYear || null : null,
+      albumReleaseYear: revealVisible ? slip?.albumReleaseYear || null : null,
+      originalYearFixed: revealVisible ? Boolean(slip?.originalYearFixed) : false,
       myGuessCorrect: Boolean(myEntry?.isCorrect),
       myTotalDelta: myEntry?.totalDelta ?? 0,
       myTimelinePlaced: Boolean(myEntry?.timelinePlaced),
@@ -1349,13 +1418,13 @@ function buildSanitizedPlayerView(playerId) {
       myTitleMatched: Boolean(myEntry?.titleMatched),
       myBonusDelta: myEntry?.bonusDelta ?? 0,
       myEarnedChip: Boolean(myEntry?.earnedChip),
-      sneakyBonusEarned: Boolean(revealed && slip?.playerId === playerId && latest?.sneakyAwarded),
-      title: slip ? (revealed || !blind ? slip.title : "Mystery track") : "",
-      artist: slip ? (revealed || !blind ? slip.artist : "Listen closely") : "",
-      artwork: slip ? (revealed || !blind ? slip.artwork || "" : "") : "",
-      accusedName: revealed ? accused?.name || "" : null,
-      mrWhiteName: revealed ? mrWhitePlayer?.name || "" : null,
-      caughtMrWhite: revealed ? Boolean(mrw.caughtMrWhite) : false,
+      sneakyBonusEarned: Boolean(revealVisible && slip?.playerId === playerId && latest?.sneakyAwarded),
+      title: slip ? (revealVisible || !blind ? slip.title : "Mystery track") : "",
+      artist: slip ? (revealVisible || !blind ? slip.artist : "Listen closely") : "",
+      artwork: slip ? (revealVisible || !blind ? slip.artwork || "" : "") : "",
+      accusedName: revealVisible ? accused?.name || "" : null,
+      mrWhiteName: revealVisible ? mrWhitePlayer?.name || "" : null,
+      caughtMrWhite: revealVisible ? Boolean(mrw.caughtMrWhite) : false,
       mrWhiteTheme: showSongs ? mrw.theme || "" : null,
       civilianSong: showSongs ? mrw.civilianSong : null,
       undercoverSong: showSongs ? mrw.undercoverSong || mrw.impostorSong : null,
@@ -1584,8 +1653,19 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
         return null;
       }
     },
-    onStatusChange: ({ transport }) => {
+    onStatusChange: ({ transport, connected }) => {
       runtime.roomTransport = transport;
+      runtime.roomSignalingConnected = connected !== false;
+      const statusEl = document.getElementById("lobby-signal-status");
+      if (statusEl) {
+        statusEl.className = `lobby-signal-pill ${runtime.roomSignalingConnected ? "is-live" : "is-reconnecting"}`;
+        statusEl.innerHTML = runtime.roomSignalingConnected
+          ? `<span class="lobby-signal-dot" aria-hidden="true"></span>Lobby live`
+          : `<span class="lobby-signal-dot" aria-hidden="true"></span>Reconnecting lobby... <button type="button" class="text-btn" id="btn-retry-lobby-signal" style="padding: 0 6px; font-size: 0.78rem;">Retry</button>`;
+        document.getElementById("btn-retry-lobby-signal")?.addEventListener("click", () => {
+          runtime.roomHost?.reconnectSignaling();
+        });
+      }
     },
   });
 
@@ -1777,6 +1857,7 @@ async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = fa
             roundNumber: state.gameVariant === "mr_white" ? state.mrWhite.roundNumber : state.roundIndex + 1,
             totalRounds: state.potOrder.length,
             subPhase: state.roundSubPhase,
+            revealStage: state.roundSubPhase === "reveal" ? runtime.revealStage || "standings" : "standings",
             listenIndex: state.mrWhite?.listenIndex || 0,
             slipDrawn: true,
             revealed,
@@ -2134,8 +2215,8 @@ function renderLobby() {
               <input type="text" id="join-name-input" class="text-input" placeholder="e.g. Sanne" maxlength="28" value="${esc(runtime.phonePlayerName)}" autocomplete="off" required />
             </div>
 
-            <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>
-              ${runtime.phoneJoining ? "Joining game..." : "Enter"}
+            <button type="submit" class="btn-primary btn-block" id="btn-join-submit" ${runtime.phoneJoining ? "disabled" : ""}>
+              ${runtime.phoneJoining ? esc(runtime.phoneJoinStatus || "Joining game...") : "Enter"}
             </button>
           </form>
         </div>
@@ -3141,8 +3222,8 @@ function renderCollect() {
           ${
             runtime.manualEntryOpen
               ? `<form id="manual-slip-form" style="margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px;">
-                  <input type="text" id="manual-title" class="text-input" placeholder="Song title" required />
-                  <input type="text" id="manual-artist" class="text-input" placeholder="Artist" required />
+                  <input type="text" id="manual-title" class="text-input" placeholder="Song title" value="${esc(runtime.manualTitleDraft || "")}" required />
+                  <input type="text" id="manual-artist" class="text-input" placeholder="Artist" value="${esc(runtime.manualArtistDraft || "")}" required />
                   <button type="submit" class="btn-secondary">Drop in pot</button>
                 </form>`
               : ""
@@ -3197,6 +3278,8 @@ function renderCollect() {
   document.getElementById("btn-finish-player-slips").addEventListener("click", () => {
     runtime.searchResults = [];
     runtime.searchQuery = "";
+    runtime.manualTitleDraft = "";
+    runtime.manualArtistDraft = "";
     runtime.manualEntryOpen = false;
     if (isLastPlayer) {
       if (state.gameVariant === "audio_twist") {
@@ -3277,11 +3360,10 @@ async function searchTracksForPhone(query) {
 function wireSongEntryListeners(playerId, onAdded) {
   const searchForm = document.getElementById("song-search-form");
   const searchInput = document.getElementById("song-search-input");
-  const resultsWrap = document.getElementById("host-search-results");
-  const searchBtn = document.getElementById("host-search-btn");
 
   const bindPickButtons = () => {
-    (resultsWrap || dom.main).querySelectorAll("[data-pick-track]").forEach((btn) => {
+    const liveWrap = document.getElementById("host-search-results") || dom.main;
+    liveWrap.querySelectorAll("[data-pick-track]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const track = runtime.searchResults[Number(btn.dataset.pickTrack)];
         if (!track) return;
@@ -3301,16 +3383,17 @@ function wireSongEntryListeners(playerId, onAdded) {
   };
 
   const updateResultsInPlace = () => {
-    if (resultsWrap) {
-      resultsWrap.innerHTML = renderSearchResultsHtml();
+    const liveWrap = document.getElementById("host-search-results");
+    const liveBtn = document.getElementById("host-search-btn");
+    if (liveWrap) {
+      liveWrap.innerHTML = renderSearchResultsHtml();
       bindPickButtons();
     }
-    if (searchBtn) searchBtn.textContent = runtime.searchLoading ? "..." : "Search";
+    if (liveBtn) liveBtn.textContent = runtime.searchLoading ? "..." : "Search";
   };
 
   const runSearch = async (q) => {
     const trimmed = String(q || "").trim();
-    runtime.searchQuery = trimmed;
     if (!trimmed) {
       runtime.searchResults = [];
       runtime.searchDoneEmpty = false;
@@ -3382,6 +3465,13 @@ function wireSongEntryListeners(playerId, onAdded) {
     if (runtime.manualEntryOpen) document.getElementById("manual-title")?.focus();
   });
 
+  document.getElementById("manual-title")?.addEventListener("input", (e) => {
+    runtime.manualTitleDraft = e.target.value;
+  });
+  document.getElementById("manual-artist")?.addEventListener("input", (e) => {
+    runtime.manualArtistDraft = e.target.value;
+  });
+
   document.getElementById("manual-slip-form")?.addEventListener("submit", (e) => {
     e.preventDefault();
     const res = addSlipToPot(state, playerId, {
@@ -3392,6 +3482,8 @@ function wireSongEntryListeners(playerId, onAdded) {
       showToast(res.error, "error");
       return;
     }
+    runtime.manualTitleDraft = "";
+    runtime.manualArtistDraft = "";
     playSlipDrop();
     onAdded();
   });
@@ -3400,7 +3492,11 @@ function wireSongEntryListeners(playerId, onAdded) {
 function renderCollectRoomHost() {
   const pinFormatted = formatPinDisplay(state.roomCode);
   const joinUrl = buildJoinUrl(state.roomCode, runtime.serverInfo);
-  const qrSvg = renderQRSvg(joinUrl, { ariaLabel: `Join Guilty Tracker PIN ${pinFormatted}` });
+  if (runtime.cachedQrUrl !== joinUrl || !runtime.cachedQrSvg) {
+    runtime.cachedQrUrl = joinUrl;
+    runtime.cachedQrSvg = renderQRSvg(joinUrl, { ariaLabel: `Join Guilty Tracker PIN ${pinFormatted}` });
+  }
+  const qrSvg = runtime.cachedQrSvg;
   const submitSongs = needsSongSubmission(state);
   const required = getRequiredSlipsPerPlayer(state);
   const isInstantHitster = state.gameVariant === "hitster" && state.hitsterSource !== "players";
@@ -3523,6 +3619,14 @@ function renderCollectRoomHost() {
         <div class="pin-hero-box">
           <div class="pin-label">Game PIN</div>
           <div class="pin-digits">${esc(pinFormatted)}</div>
+          <div id="lobby-signal-status" class="lobby-signal-pill ${runtime.roomSignalingConnected ? "is-live" : "is-reconnecting"}" style="margin-top: 8px;">
+            <span class="lobby-signal-dot" aria-hidden="true"></span>
+            ${
+              runtime.roomSignalingConnected
+                ? "Lobby live"
+                : `Reconnecting lobby... <button type="button" class="text-btn" id="btn-retry-lobby-signal" style="padding: 0 6px; font-size: 0.78rem;">Retry</button>`
+            }
+          </div>
           <button type="button" class="text-btn" id="btn-copy-pin" style="margin-top: 6px;">Copy PIN &amp; join link</button>
         </div>
 
@@ -3541,6 +3645,10 @@ function renderCollectRoomHost() {
   if (isClassicMrWhite(state)) {
     wireMrWhiteRoleConfigListeners();
   }
+
+  document.getElementById("btn-retry-lobby-signal")?.addEventListener("click", () => {
+    runtime.roomHost?.reconnectSignaling();
+  });
 
   document.getElementById("btn-copy-pin")?.addEventListener("click", async () => {
     try {
@@ -4004,12 +4112,22 @@ function renderMrWhiteRound() {
   // 3) Theme-Bring Listening Stage (for Secret Theme sub-variant)
   if (state.roundSubPhase === "mrwhite_listen") {
     const slip = getCurrentSlip(state);
+    const existingMrwListen = dom.main.querySelector("[data-mrw-listen-key]");
+    const mrwListenKey = `${state.mrWhite.listenIndex}_${slip?.id || ""}`;
+    if (existingMrwListen && existingMrwListen.dataset.mrwListenKey === mrwListenKey) {
+      return;
+    }
     const submitter = slip ? getPlayerById(state, slip.playerId) : null;
     const isLastTrack = state.mrWhite.listenIndex + 1 >= state.potOrder.length;
     const spotifyOpenUrl = slip ? buildSpotifyOpenUrl(slip) : "";
     const qrSvg = slip ? renderQRSvg(spotifyOpenUrl, { ariaLabel: `Open ${slip.title} on Spotify` }) : "";
+    const showPreviewAudio = Boolean(
+      slip?.previewUrl &&
+      (!runtime.spotifyConnected || (runtime.spotifyPlaybackState === "fallback" && runtime.spotifyPlaybackSlipId === (slip.id || slip.title || "")))
+    );
 
     dom.main.innerHTML = `
+      <div data-mrw-listen-key="${esc(mrwListenKey)}">
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap;">
         <p class="small-note" style="margin: 0;">Music Mr. White · Track ${state.mrWhite.listenIndex + 1} of ${state.potOrder.length}${esc(pinBadgeText)}</p>
         <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
@@ -4039,7 +4157,7 @@ function renderMrWhiteRound() {
               ? `<div class="youtube-embed-wrap">
                   <iframe class="youtube-embed-frame" src="${esc(buildYouTubeEmbedUrl(slip.youtubeId, { autoplay: true }))}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen title="YouTube player"></iframe>
                 </div>`
-              : slip?.previewUrl
+              : showPreviewAudio
                 ? `<audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>`
                 : ""
           }
@@ -4082,6 +4200,7 @@ function renderMrWhiteRound() {
           ${!isLastTrack ? `<button type="button" class="text-btn btn-block" id="btn-mrwhite-skip-to-vote" style="margin-top: 8px;">Skip ahead to vote</button>` : ""}
         </aside>
       </section>
+      </div>
     `;
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
@@ -4136,6 +4255,7 @@ function renderMrWhiteRound() {
             <h2>${isClassic ? (isRevote ? "Break the tie — who gets eliminated?" : "Vote someone out") : "Who is Mr. White?"}</h2>
             <p class="small-note">${votedCount} of ${aliveIds.length} ${isClassic ? "alive " : ""}votes locked in</p>
           </div>
+          ${renderLiveGuessesToggleHtml()}
         </div>
 
         ${renderVotingAreaHtml(null, {
@@ -4594,135 +4714,120 @@ function renderMrWhiteRound() {
    Guilty Pot & Hitster Playing / Reveal Screens
    ========================================================================== */
 
-function renderRoundPlaying(slip, pinBadgeText) {
-  const isHitster = state.gameVariant === "hitster";
-  const blind = state.hideTitleUntilReveal || (isHitster && state.hitsterSource !== "players");
-  const isYouTube = Boolean(slip.youtubeId);
-  const spotifyOpenUrl = buildSpotifyOpenUrl(slip);
-  const spotifyAppLink = buildSpotifyAppDeepLink(slip);
-  const spotifyEmbedUrl = buildSpotifyEmbedUrl(slip);
-  const youtubeWatchUrl = isYouTube ? buildYouTubeWatchUrl(slip.youtubeId) : buildYouTubeSearchUrl(slip);
-  const youtubeEmbedUrl = isYouTube ? buildYouTubeEmbedUrl(slip.youtubeId, { autoplay: true }) : "";
-  const qrTargetUrl = isYouTube ? youtubeWatchUrl : spotifyOpenUrl;
-  const qrSvg = renderQRSvg(qrTargetUrl, { ariaLabel: `Open ${slip.title} on ${isYouTube ? "YouTube" : "Spotify"}` });
-  const votedCount = Object.keys(state.currentVotes).length;
-  const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
+function renderLiveGuessesToggleHtml() {
+  if (state.mode !== "room") return "";
+  return `
+    <label class="live-guesses-toggle" title="Toggle whether individual player guesses are shown on the host screen while voting">
+      <span>Show guesses</span>
+      <input type="checkbox" class="switch-input switch-input-sm" id="toggle-live-guesses" ${state.showLiveGuesses ? "checked" : ""} />
+    </label>
+  `;
+}
 
-  const voteTitle = isHitster
-    ? state.hitsterStyle === "timeline"
-      ? "Place this song on your timeline"
-      : "Guess the release year"
-    : "Who put this song in the pot?";
+function renderRoundSpotifyToolbarHtml(slip, isInPlaylist) {
+  if (!runtime.spotifyConnected) return "";
+  const activeDevice = runtime.spotifyDevices.find((d) => d.id === runtime.selectedDeviceId);
+  const slipKey = slip.id || slip.title || "";
+  const isThisSlip = runtime.spotifyPlaybackSlipId === slipKey;
+  const playState = isThisSlip ? runtime.spotifyPlaybackState : "idle";
 
-  dom.main.innerHTML = `
-    <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
-      <p class="small-note" style="margin: 0;">${isHitster ? `Hitster · ${esc(getHitsterDeckLabel(state))}` : "Guilty Pot"} · Round ${state.roundIndex + 1} of ${state.potOrder.length}${esc(pinBadgeText)}</p>
-      <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
+  let statusHtml = "";
+  if (playState === "starting") {
+    statusHtml = `<div class="spotify-status-line is-starting">Starting full track on Spotify...</div>`;
+  } else if (playState === "playing" && runtime.spotifyPlaying) {
+    statusHtml = `<div class="spotify-status-line is-playing">Playing full track via Spotify Connect${activeDevice ? ` (${esc(activeDevice.name)})` : ""}</div>`;
+  } else if (playState === "fallback" && runtime.spotifyPlaybackError) {
+    statusHtml = `<div class="notice-banner" style="margin-top: 10px; margin-bottom: 0;">${esc(runtime.spotifyPlaybackError)}</div>`;
+  }
+
+  return `
+    <div class="playback-toolbar">
+      <button type="button" class="btn-primary" id="btn-spotify-play">${runtime.spotifyPlaying ? "Restart on Spotify" : "Play on Spotify"}</button>
+      <button type="button" class="btn-secondary" id="btn-spotify-pause">Pause</button>
+      <button type="button" class="btn-secondary" id="btn-instant-add-playlist" ${runtime.addingSlipToPlaylist ? "disabled" : ""}>
+        ${runtime.addingSlipToPlaylist ? "Adding..." : isInPlaylist ? "In playlist" : "+ Add to playlist"}
+      </button>
+      ${
+        runtime.spotifyDevices.length > 0
+          ? `<select class="select-input" id="stage-device-select" style="width: auto; flex: 1; min-width: 170px;">
+              ${runtime.spotifyDevices.map((d) => `<option value="${esc(d.id)}" ${d.id === runtime.selectedDeviceId ? "selected" : ""}>${esc(d.name)}</option>`).join("")}
+            </select>`
+          : `<button type="button" class="text-btn" id="btn-stage-refresh-devices">Find Spotify speaker</button>`
+      }
     </div>
+    ${statusHtml}
+  `;
+}
 
-    ${renderBlitzBarHtml(state.timerSeconds, state.roundStartedAt)}
+function getRoundMediaState(slip, isYouTube, blind, spotifyEmbedUrl) {
+  const slipKey = slip.id || slip.title || "";
+  const isThisSlip = runtime.spotifyPlaybackSlipId === slipKey;
+  const spotifyActiveOrStarting =
+    runtime.spotifyConnected &&
+    isThisSlip &&
+    (runtime.spotifyPlaybackState === "starting" || runtime.spotifyPlaybackState === "playing");
 
-    <section class="workspace-grid">
-      <div class="surface-panel playback-deck">
-        <article class="paper-slip">
-          <div class="paper-slip-top">
-            ${!blind && slip.artwork ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />` : `<div class="slip-vinyl-placeholder is-spinning" aria-hidden="true"></div>`}
-            <div class="slip-meta">
-              <h1 class="slip-title" style="font-size: var(--text-heading);">${esc(blind ? "Mystery track" : slip.title)}</h1>
-              <div class="slip-artist">${esc(blind ? "Listen closely — title & year reveal after votes" : slip.artist)}</div>
-            </div>
-          </div>
-        </article>
+  const showPreviewAudio = Boolean(!isYouTube && slip.previewUrl && !spotifyActiveOrStarting);
+  // Only show Spotify's 30s web embed when Spotify Connect isn't actively playing the full song
+  const showSpotifyEmbed = Boolean(!isYouTube && spotifyEmbedUrl && !blind && !spotifyActiveOrStarting);
 
+  const sig = isYouTube
+    ? `yt:${slip.youtubeId}:${blind ? 1 : 0}`
+    : `sp:${showPreviewAudio ? slip.previewUrl : ""}|emb:${showSpotifyEmbed ? spotifyEmbedUrl : ""}`;
+
+  let html = "";
+  if (isYouTube) {
+    const youtubeEmbedUrl = buildYouTubeEmbedUrl(slip.youtubeId, { autoplay: true });
+    html = `
+      <div class="youtube-embed-wrap">
+        <iframe class="youtube-embed-frame" src="${esc(youtubeEmbedUrl)}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen title="YouTube player"></iframe>
         ${
-          runtime.spotifyConnected
-            ? `
-          <div class="playback-toolbar">
-            <button type="button" class="btn-primary" id="btn-spotify-play">${runtime.spotifyPlaying ? "Restart on Spotify" : "Play on Spotify"}</button>
-            <button type="button" class="btn-secondary" id="btn-spotify-pause">Pause</button>
-            <button type="button" class="btn-secondary" id="btn-instant-add-playlist" ${runtime.addingSlipToPlaylist ? "disabled" : ""}>
-              ${runtime.addingSlipToPlaylist ? "Adding..." : isInPlaylist ? "In playlist" : "+ Add to playlist"}
-            </button>
-            ${
-              runtime.spotifyDevices.length > 0
-                ? `<select class="select-input" id="stage-device-select" style="width: auto; flex: 1; min-width: 170px;">
-                    ${runtime.spotifyDevices.map((d) => `<option value="${esc(d.id)}" ${d.id === runtime.selectedDeviceId ? "selected" : ""}>${esc(d.name)}</option>`).join("")}
-                  </select>`
-                : `<button type="button" class="text-btn" id="btn-stage-refresh-devices">Find Spotify speaker</button>`
-            }
-          </div>`
+          blind
+            ? `<div class="youtube-blind-mask">
+                <h3>Blind audio playing from YouTube</h3>
+                <p class="small-note" style="margin: 0 auto;">Video and song title stay hidden until reveal.</p>
+              </div>`
             : ""
         }
-
-        ${
-          isYouTube
-            ? `<div class="youtube-embed-wrap">
-                <iframe class="youtube-embed-frame" src="${esc(youtubeEmbedUrl)}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen title="YouTube player"></iframe>
-                ${
-                  blind
-                    ? `<div class="youtube-blind-mask">
-                        <h3>Blind audio playing from YouTube</h3>
-                        <p class="small-note" style="margin: 0 auto;">Video and song title stay hidden until reveal.</p>
-                      </div>`
-                    : ""
-                }
-              </div>`
-            : slip.previewUrl
-              ? `<div>
-                  <p class="small-note" style="margin-bottom: 6px;">Now playing preview (auto-started)</p>
-                  <audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>
-                </div>`
-              : ""
-        }
-
-        ${!isYouTube && spotifyEmbedUrl && !blind ? `<iframe class="spotify-embed-frame" src="${esc(spotifyEmbedUrl)}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" title="Spotify player"></iframe>` : ""}
-
-        <div class="hitster-qr-box">
-          <div class="qr-frame">${qrSvg}</div>
-          <div style="flex: 1; min-width: 0;">
-            <h3>${isYouTube ? "Scan or open on YouTube" : "Scan or open in Spotify"}</h3>
-            <p class="small-note" style="margin-bottom: 12px;">${
-              isYouTube
-                ? "Added via YouTube link. Scan with any phone or open directly in YouTube."
-                : "Scan with any phone camera just like Hitster, or launch Spotify or YouTube on this device."
-            }</p>
-            <div class="qr-actions">
-              ${
-                isYouTube
-                  ? `<a class="btn-secondary" href="${esc(youtubeWatchUrl)}" target="_blank" rel="noopener">Open on YouTube</a>
-                     <a class="text-btn" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Find on Spotify</a>`
-                  : `<a class="btn-secondary" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Open in Spotify</a>
-                     <a class="text-btn" href="${esc(youtubeWatchUrl)}" target="_blank" rel="noopener">YouTube</a>
-                     <a class="text-btn" href="${esc(spotifyAppLink)}">Desktop app</a>`
-              }
-            </div>
-          </div>
-        </div>
       </div>
-
-      <div class="surface-panel">
-        <div class="voting-header">
-          <div>
-            <h2>${esc(voteTitle)}</h2>
-            <p class="small-note">${votedCount} of ${state.players.length} answers locked in</p>
-          </div>
+    `;
+  } else {
+    if (showPreviewAudio) {
+      html += `
+        <div>
+          <p class="small-note" style="margin-bottom: 6px;">${runtime.spotifyConnected ? "30s browser preview fallback" : "Now playing preview (auto-started)"}</p>
+          <audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(slip.previewUrl)}"></audio>
         </div>
+      `;
+    }
+    if (showSpotifyEmbed) {
+      html += `<iframe class="spotify-embed-frame" src="${esc(spotifyEmbedUrl)}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" title="Spotify player"></iframe>`;
+    }
+  }
+  return { sig, html };
+}
 
-        ${renderVotingAreaHtml(slip)}
-
-        <div style="margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);">
-          <button type="button" class="btn-primary btn-block" id="btn-reveal-owner" ${votedCount === 0 ? "disabled" : ""}>
-            ${isHitster ? "Reveal track & year" : "Reveal who chose this song"}
-          </button>
-        </div>
+function renderRoundVotingPanelHtml(slip, isHitster, voteTitle, votedCount) {
+  return `
+    <div class="voting-header">
+      <div>
+        <h2>${esc(voteTitle)}</h2>
+        <p class="small-note">${votedCount} of ${state.players.length} answers locked in</p>
       </div>
-    </section>
+      ${renderLiveGuessesToggleHtml()}
+    </div>
+
+    ${renderVotingAreaHtml(slip)}
+
+    <div style="margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);">
+      <button type="button" class="btn-primary btn-block" id="btn-reveal-owner" ${votedCount === 0 ? "disabled" : ""}>
+        ${isHitster ? "Reveal track & year" : "Reveal who chose this song"}
+      </button>
+    </div>
   `;
+}
 
-  const stageAudio = document.getElementById("stage-preview-audio");
-  if (stageAudio && runtime.previewPlayingSlipId === slip.id) runtime.previewAudioEl = stageAudio;
-
-  document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+function wireRoundSpotifyToolbar(slip) {
   document.getElementById("stage-device-select")?.addEventListener("change", (e) => {
     runtime.selectedDeviceId = e.target.value;
   });
@@ -4731,20 +4836,36 @@ function renderRoundPlaying(slip, pinBadgeText) {
     render();
   });
   document.getElementById("btn-spotify-play")?.addEventListener("click", async () => {
+    const slipKey = slip.id || slip.title || "";
+    runtime.spotifyPlaybackSlipId = slipKey;
+    runtime.spotifyPlaybackState = "starting";
+    runtime.spotifyPlaybackError = "";
+    render();
     try {
       const resolved = await resolveSlipSpotifyTrack(slip);
       if (!resolved?.spotifyUri) {
-        showToast("Could not find a Spotify track URI.", "error");
+        runtime.spotifyPlaybackState = "fallback";
+        runtime.spotifyPlaybackError = "Could not find a Spotify track URI for this song.";
+        showToast(runtime.spotifyPlaybackError, "error");
+        render();
         return;
       }
       slip.spotifyUri = resolved.spotifyUri;
+      if (resolved.spotifyId) slip.spotifyId = resolved.spotifyId;
       await refreshSpotifyDevices();
-      await playOnSpotifyDevice(resolved.spotifyUri, runtime.selectedDeviceId);
+      const playRes = await playOnSpotifyDevice(resolved.spotifyUri, runtime.selectedDeviceId);
+      if (playRes?.deviceId) runtime.selectedDeviceId = playRes.deviceId;
       stopPreviewAudio();
       runtime.spotifyPlaying = true;
+      runtime.spotifyPlaybackState = "playing";
+      runtime.spotifyPlaybackError = "";
       render();
     } catch (err) {
-      showToast(err.message || "Open Spotify on a device first.", "error");
+      runtime.spotifyPlaying = false;
+      runtime.spotifyPlaybackState = "fallback";
+      runtime.spotifyPlaybackError = err?.message || "Open Spotify on a device first.";
+      showToast(runtime.spotifyPlaybackError, "error");
+      render();
     }
   });
   document.getElementById("btn-spotify-pause")?.addEventListener("click", async () => {
@@ -4756,14 +4877,170 @@ function renderRoundPlaying(slip, pinBadgeText) {
     } catch {}
   });
   document.getElementById("btn-instant-add-playlist")?.addEventListener("click", () => addSlipImmediatelyToPlaylist(slip));
+}
 
-  wireVotingListeners();
+function scheduleSpotlightToStandings(slipKey, delayMs = 4800) {
+  if (runtime.revealAutoTimer) {
+    window.clearTimeout(runtime.revealAutoTimer);
+    runtime.revealAutoTimer = null;
+  }
+  runtime.revealAutoTimer = window.setTimeout(() => {
+    runtime.revealAutoTimer = null;
+    if (
+      runtime.revealAutoPaused ||
+      state.phase !== "round" ||
+      state.roundSubPhase !== "reveal" ||
+      runtime.revealRoundKey !== slipKey ||
+      runtime.revealStage !== "spotlight"
+    ) {
+      return;
+    }
+    runtime.revealStage = "standings";
+    persistAndRender();
+  }, delayMs);
+}
 
-  document.getElementById("btn-reveal-owner")?.addEventListener("click", () => {
-    revealCurrentRound(state);
+function startRoundRevealSequence(slip) {
+  clearRevealTimers();
+  const slipKey = slip?.id || String(state.roundIndex);
+  runtime.revealRoundKey = slipKey;
+  runtime.revealStage = "suspense";
+  runtime.revealAutoPaused = false;
+  playRevealSuspense();
+  persistAndRender();
+
+  runtime.revealSuspenseTimer = window.setTimeout(() => {
+    runtime.revealSuspenseTimer = null;
+    if (state.phase !== "round" || state.roundSubPhase !== "reveal" || runtime.revealRoundKey !== slipKey) return;
+    runtime.revealStage = "spotlight";
     playRevealChord();
     persistAndRender();
+    scheduleSpotlightToStandings(slipKey, 4800);
+  }, 850);
+}
+
+function wireRoundVotingPanel(slip) {
+  wireVotingListeners();
+  document.getElementById("btn-reveal-owner")?.addEventListener("click", () => {
+    revealCurrentRound(state);
+    startRoundRevealSequence(slip);
   });
+}
+
+function renderRoundPlaying(slip, pinBadgeText) {
+  const isHitster = state.gameVariant === "hitster";
+  const blind = state.hideTitleUntilReveal || (isHitster && state.hitsterSource !== "players");
+  const isYouTube = Boolean(slip.youtubeId);
+  const spotifyOpenUrl = buildSpotifyOpenUrl(slip);
+  const spotifyAppLink = buildSpotifyAppDeepLink(slip);
+  const spotifyEmbedUrl = buildSpotifyEmbedUrl(slip);
+  const youtubeWatchUrl = isYouTube ? buildYouTubeWatchUrl(slip.youtubeId) : buildYouTubeSearchUrl(slip);
+  const qrTargetUrl = isYouTube ? youtubeWatchUrl : spotifyOpenUrl;
+  const votedCount = Object.keys(state.currentVotes).length;
+  const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
+
+  const voteTitle = isHitster
+    ? state.hitsterStyle === "timeline"
+      ? "Place this song on your timeline"
+      : "Guess the release year"
+    : "Who put this song in the pot?";
+
+  const mediaState = getRoundMediaState(slip, isYouTube, blind, spotifyEmbedUrl);
+  const stageKey = `${slip.id || state.roundIndex}_${blind ? 1 : 0}`;
+  const existingStage = dom.main.querySelector("[data-playing-stage]");
+
+  // Surgical in-place update when staying on the same playing track:
+  // NEVER destroys/restarts <audio>, YouTube iframe, or Spotify embed when players vote or join!
+  if (existingStage && existingStage.dataset.playingStage === stageKey) {
+    const votingPanel = document.getElementById("round-voting-panel");
+    if (votingPanel) {
+      votingPanel.innerHTML = renderRoundVotingPanelHtml(slip, isHitster, voteTitle, votedCount);
+      wireRoundVotingPanel(slip);
+    }
+
+    const toolbarWrap = document.getElementById("round-spotify-toolbar");
+    if (toolbarWrap) {
+      toolbarWrap.innerHTML = renderRoundSpotifyToolbarHtml(slip, isInPlaylist);
+      wireRoundSpotifyToolbar(slip);
+    }
+
+    const mediaWrap = document.getElementById("round-media-container");
+    if (mediaWrap && mediaWrap.dataset.mediaSig !== mediaState.sig) {
+      mediaWrap.dataset.mediaSig = mediaState.sig;
+      mediaWrap.innerHTML = mediaState.html;
+      const stageAudio = document.getElementById("stage-preview-audio");
+      if (stageAudio) runtime.previewAudioEl = stageAudio;
+    }
+    return;
+  }
+
+  const qrSvg = renderQRSvg(qrTargetUrl, { ariaLabel: `Open ${slip.title} on ${isYouTube ? "YouTube" : "Spotify"}` });
+
+  dom.main.innerHTML = `
+    <div data-playing-stage="${esc(stageKey)}">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
+        <p class="small-note" style="margin: 0;">${isHitster ? `Hitster · ${esc(getHitsterDeckLabel(state))}` : "Guilty Pot"} · Round ${state.roundIndex + 1} of ${state.potOrder.length}${esc(pinBadgeText)}</p>
+        <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
+      </div>
+
+      ${renderBlitzBarHtml(state.timerSeconds, state.roundStartedAt)}
+
+      <section class="workspace-grid">
+        <div class="surface-panel playback-deck">
+          <article class="paper-slip">
+            <div class="paper-slip-top">
+              ${!blind && slip.artwork ? `<img class="slip-artwork" src="${esc(slip.artwork)}" alt="" />` : `<div class="slip-vinyl-placeholder is-spinning" aria-hidden="true"></div>`}
+              <div class="slip-meta">
+                <h1 class="slip-title" style="font-size: var(--text-heading);">${esc(blind ? "Mystery track" : slip.title)}</h1>
+                <div class="slip-artist">${esc(blind ? "Listen closely — title & year reveal after votes" : slip.artist)}</div>
+              </div>
+            </div>
+          </article>
+
+          <div id="round-spotify-toolbar">${renderRoundSpotifyToolbarHtml(slip, isInPlaylist)}</div>
+
+          <div id="round-media-container" data-media-sig="${esc(mediaState.sig)}" style="display: flex; flex-direction: column; gap: 14px;">
+            ${mediaState.html}
+          </div>
+
+          <div class="hitster-qr-box">
+            <div class="qr-frame">${qrSvg}</div>
+            <div style="flex: 1; min-width: 0;">
+              <h3>${isYouTube ? "Scan or open on YouTube" : "Scan or open in Spotify"}</h3>
+              <p class="small-note" style="margin-bottom: 12px;">${
+                isYouTube
+                  ? "Added via YouTube link. Scan with any phone or open directly in YouTube."
+                  : "Scan with any phone camera just like Hitster, or launch Spotify or YouTube on this device."
+              }</p>
+              <div class="qr-actions">
+                ${
+                  isYouTube
+                    ? `<a class="btn-secondary" href="${esc(youtubeWatchUrl)}" target="_blank" rel="noopener">Open on YouTube</a>
+                       <a class="text-btn" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Find on Spotify</a>`
+                    : `<a class="btn-secondary" href="${esc(spotifyOpenUrl)}" target="_blank" rel="noopener">Open in Spotify</a>
+                       <a class="text-btn" href="${esc(youtubeWatchUrl)}" target="_blank" rel="noopener">YouTube</a>
+                       <a class="text-btn" href="${esc(spotifyAppLink)}">Desktop app</a>`
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="surface-panel" id="round-voting-panel">
+          ${renderRoundVotingPanelHtml(slip, isHitster, voteTitle, votedCount)}
+        </div>
+      </section>
+    </div>
+  `;
+
+  const stageAudio = document.getElementById("stage-preview-audio");
+  if (stageAudio && runtime.previewPlayingSlipId === (slip.id || slip.title)) {
+    runtime.previewAudioEl = stageAudio;
+  }
+
+  document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+  wireRoundSpotifyToolbar(slip);
+  wireRoundVotingPanel(slip);
 }
 
 function renderVotingAreaHtml(
@@ -4790,9 +5067,36 @@ function renderVotingAreaHtml(
     ? state.players.filter((p) => eligibleTargetIds.includes(p.id))
     : state.players;
 
+  // Default in Live Lobby: hide what each player guessed so everyone looking at the main screen can't peek!
+  const hideGuesses = state.mode === "room" && !state.showLiveGuesses;
+
+  if (hideGuesses) {
+    return `
+      <p class="small-note" style="margin-bottom: 12px;">Guesses stay hidden on the main screen until reveal. Toggle <strong>Show guesses</strong> above if you want to view or override them.</p>
+      <div class="voter-rows">
+        ${voters
+          .map((voter) => {
+            const locked = Boolean(state.currentVotes[voter.id]);
+            return `
+              <div class="voter-status-row ${locked ? "is-voted" : ""}">
+                <div class="player-identity">
+                  <span class="player-avatar" style="background-color: ${esc(voter.color)}">${esc(getInitials(voter.name))}</span>
+                  <span class="player-name">${esc(voter.name)}</span>
+                </div>
+                <span class="vote-status-pill ${locked ? "is-locked" : "is-waiting"}">
+                  ${locked ? "✓ Locked in" : "Waiting..."}
+                </span>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    `;
+  }
+
   const intro =
     state.mode === "room"
-      ? `<p class="small-note" style="margin-bottom: 12px;">Players are locking in votes on their phones right now. You can also enter a vote here if needed.</p>`
+      ? `<p class="small-note" style="margin-bottom: 12px;">Live guesses are visible. You can also enter or adjust a vote manually here.</p>`
       : "";
 
   return `
@@ -4872,6 +5176,12 @@ function renderVotingAreaHtml(
 }
 
 function wireVotingListeners() {
+  document.getElementById("toggle-live-guesses")?.addEventListener("change", (e) => {
+    state.showLiveGuesses = Boolean(e.target.checked);
+    saveGameState(state);
+    render();
+  });
+
   dom.main.querySelectorAll("[data-table-voter]").forEach((sel) => {
     sel.addEventListener("change", (e) => {
       const voterId = sel.dataset.tableVoter;
@@ -4938,9 +5248,150 @@ function renderRoundReveal(slip) {
   const board = getSortedLeaderboard(state);
   const hasMoreRounds = state.roundIndex + 1 < state.potOrder.length;
   const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
+  const slipKey = slip.id || String(state.roundIndex);
+
+  if (runtime.revealRoundKey !== slipKey) {
+    runtime.revealRoundKey = slipKey;
+    runtime.revealStage = "standings";
+  }
+
+  const stage = runtime.revealStage || "standings";
+  const nonOwnerCount = (latest?.voteBreakdown || []).filter((v) => !v.isOwner).length;
+  const correctCount = latest?.correctGuessers || 0;
+
+  // STAGE 1A: Brief Suspense Beat (0.85s) before popping the owner!
+  if (stage === "suspense") {
+    dom.main.innerHTML = `
+      <section class="reveal-stage-wrap">
+        <div class="reveal-stage-card is-suspense">
+          <p class="reveal-eyebrow">Round ${state.roundIndex + 1} of ${state.potOrder.length}</p>
+          <div class="reveal-song-chip">
+            ${slip.artwork ? `<img class="reveal-song-thumb" src="${esc(slip.artwork)}" alt="" />` : `<span class="slip-vinyl-placeholder is-spinning" style="width: 48px; height: 48px;" aria-hidden="true"></span>`}
+            <div style="min-width: 0; text-align: left;">
+              <div class="reveal-song-title">${esc(slip.title)}</div>
+              <div class="small-note">${esc(slip.artist)}</div>
+            </div>
+          </div>
+
+          <div class="reveal-mystery-orb" aria-hidden="true">?</div>
+          <h1 class="reveal-suspense-title">${isHitster ? "Checking the release year..." : "This song was put in the pot by..."}</h1>
+
+          <div style="margin-top: 22px;">
+            <button type="button" class="text-btn" id="btn-skip-suspense">Reveal now →</button>
+          </div>
+        </div>
+      </section>
+    `;
+
+    document.getElementById("btn-skip-suspense")?.addEventListener("click", () => {
+      clearRevealTimers();
+      runtime.revealStage = "spotlight";
+      runtime.revealAutoPaused = false;
+      playRevealChord();
+      persistAndRender();
+      scheduleSpotlightToStandings(slipKey, 4800);
+    });
+    return;
+  }
+
+  // STAGE 1B: Big Spotlight Reveal of Whose Song It Was (smoothly transitions into Guesses & Standings!)
+  if (stage === "spotlight") {
+    const ownerColor = owner?.color || "#1ED760";
+    let calloutText = "";
+    if (isHitster) {
+      calloutText =
+        correctCount === 0
+          ? "Tricky era! Nobody nailed it this round."
+          : correctCount === state.players.length
+            ? `Clean sweep! All ${correctCount} players nailed it!`
+            : `${correctCount} of ${state.players.length} players got it right!`;
+    } else if (latest?.sneakyAwarded) {
+      calloutText = `Sneaky pick! Nobody guessed ${owner?.name || "them"} — +1 bonus point!`;
+    } else if (correctCount === 0) {
+      calloutText = `Total plot twist! Nobody guessed ${owner?.name || "the owner"}!`;
+    } else if (nonOwnerCount > 0 && correctCount >= nonOwnerCount) {
+      calloutText = `Busted! Everyone saw right through ${owner?.name || "them"} (${correctCount}/${nonOwnerCount})!`;
+    } else {
+      calloutText = `${correctCount} of ${nonOwnerCount} ${nonOwnerCount === 1 ? "player" : "players"} guessed ${owner?.name || "the owner"}!`;
+    }
+
+    dom.main.innerHTML = `
+      <section class="reveal-stage-wrap">
+        <div class="reveal-stage-card is-spotlight" style="--reveal-accent: ${esc(ownerColor)};">
+          <div class="reveal-burst-dots" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+
+          <p class="reveal-eyebrow">${isHitster ? `Round ${state.roundIndex + 1} · Release Year` : `Round ${state.roundIndex + 1} · Put in the pot by`}</p>
+
+          ${
+            isHitster
+              ? `<div class="reveal-year-hero">${esc(slip.releaseYear || "Unknown")}</div>
+                 ${owner ? `<div class="reveal-owner-sub">Picked by <span class="player-avatar" style="background-color: ${esc(ownerColor)}; width: 24px; height: 24px; font-size: 0.72rem;">${esc(getInitials(owner.name))}</span> <strong>${esc(owner.name)}</strong></div>` : ""}`
+              : `<div class="reveal-owner-avatar" style="background-color: ${esc(ownerColor)};">${esc(getInitials(owner?.name || "?"))}</div>
+                 <h1 class="reveal-owner-hero">${esc(owner?.name || "Unknown")}</h1>`
+          }
+
+          <div class="reveal-song-chip is-revealed">
+            ${slip.artwork ? `<img class="reveal-song-thumb" src="${esc(slip.artwork)}" alt="" />` : `<span class="slip-vinyl-placeholder" style="width: 48px; height: 48px;" aria-hidden="true"></span>`}
+            <div style="min-width: 0; text-align: left;">
+              <div class="reveal-song-title">${esc(slip.title)}</div>
+              <div class="small-note">${esc(slip.artist)}${slip.releaseYear ? ` · ${slip.releaseYear}` : ""}</div>
+            </div>
+          </div>
+
+          <div class="reveal-callout-pill ${latest?.sneakyAwarded || correctCount > 0 ? "is-highlight" : ""}">
+            ${esc(calloutText)}
+          </div>
+
+          <div class="reveal-stage-actions">
+            <button type="button" class="btn-primary" id="btn-to-standings">
+              See guesses &amp; standings →
+            </button>
+            <button type="button" class="btn-secondary" id="btn-toggle-reveal-pause">
+              ${runtime.revealAutoPaused ? "Resume auto-continue" : "Pause here"}
+            </button>
+          </div>
+
+          ${
+            !runtime.revealAutoPaused
+              ? `<div class="reveal-auto-bar" aria-hidden="true"><div class="reveal-auto-fill"></div></div>`
+              : `<p class="small-note" style="margin-top: 12px;">Paused — tap <strong>See guesses &amp; standings</strong> whenever everyone is ready.</p>`
+          }
+        </div>
+      </section>
+    `;
+
+    document.getElementById("btn-to-standings")?.addEventListener("click", () => {
+      clearRevealTimers();
+      runtime.revealStage = "standings";
+      persistAndRender();
+    });
+
+    document.getElementById("btn-toggle-reveal-pause")?.addEventListener("click", () => {
+      runtime.revealAutoPaused = !runtime.revealAutoPaused;
+      if (runtime.revealAutoPaused) {
+        clearRevealTimers();
+      } else {
+        clearRevealTimers();
+        runtime.revealAutoTimer = window.setTimeout(() => {
+          runtime.revealAutoTimer = null;
+          if (!runtime.revealAutoPaused && state.phase === "round" && state.roundSubPhase === "reveal" && runtime.revealStage === "spotlight") {
+            runtime.revealStage = "standings";
+            persistAndRender();
+          }
+        }, 4200);
+      }
+      render();
+    });
+    return;
+  }
+
+  // STAGE 2: Guesses Breakdown & Updated Standings
+  const prevRankMap = latest?.prevRankMap || {};
 
   dom.main.innerHTML = `
-    <section class="workspace-grid">
+    <section class="workspace-grid reveal-standings-enter">
       <div class="surface-panel">
         <article class="paper-slip">
           <div class="paper-slip-top">
@@ -4986,13 +5437,18 @@ function renderRoundReveal(slip) {
         }
 
         <div class="section-block">
-          <h2>Round results</h2>
+          <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+            <h2>What everyone guessed</h2>
+            <button type="button" class="text-btn" id="btn-replay-spotlight" style="padding: 2px 8px;">← Replay reveal</button>
+          </div>
           <ul class="reveal-list">
             ${(latest?.voteBreakdown || [])
               .map((entry) => {
                 const voter = getPlayerById(state, entry.voterId);
                 const guessed = entry.guessedId ? getPlayerById(state, entry.guessedId) : null;
                 const notes = [];
+                let guessPillHtml = "";
+
                 if (isHitster) {
                   if (state.hitsterStyle === "timeline") {
                     notes.push(entry.timelinePlaced ? "Placed on timeline (+2)" : entry.timelineSlot !== null ? "Wrong timeline slot" : "No answer");
@@ -5011,12 +5467,16 @@ function renderRoundReveal(slip) {
                   if (entry.usedDoubleDown) notes.push(entry.isCorrect ? "2x bonus" : "2x miss (-1)");
                   if (entry.speedBonus) notes.push("Fast (+1)");
                 } else {
-                  if (entry.isOwner) notes.push(latest.sneakyAwarded ? "Owner (+1 sneaky)" : "Song owner");
-                  else if (entry.isCorrect) {
-                    notes.push(entry.usedDoubleDown ? "2x Double Down hit!" : "Guessed owner");
+                  if (entry.isOwner) {
+                    guessPillHtml = `<span class="guess-chip is-owner">Song owner</span>`;
+                    if (latest.sneakyAwarded) notes.push("+1 sneaky bonus");
+                  } else if (guessed) {
+                    guessPillHtml = `<span class="guess-chip ${entry.isCorrect ? "is-hit" : "is-miss"}"><span class="guess-chip-dot" style="background-color: ${esc(guessed.color)}"></span>Guessed ${esc(guessed.name)}${entry.isCorrect ? " ✓" : ""}</span>`;
+                    if (entry.usedDoubleDown) notes.push(entry.isCorrect ? "2x Double Down hit!" : "2x Double Down miss");
                     if (entry.speedBonus) notes.push("Fast (+1)");
-                  } else if (entry.usedDoubleDown) notes.push("Double Down miss (-1)");
-                  else notes.push(guessed ? `Guessed ${guessed.name}` : "No vote");
+                  } else {
+                    guessPillHtml = `<span class="guess-chip is-miss">No vote</span>`;
+                  }
                 }
 
                 const delta = entry.totalDelta ?? 0;
@@ -5031,9 +5491,12 @@ function renderRoundReveal(slip) {
                 <li class="reveal-row ${delta > 0 ? "is-correct" : ""}">
                   <div class="player-identity">
                     <span class="player-avatar" style="background-color: ${esc(voter?.color || "#888")}">${esc(getInitials(voter?.name || "?"))}</span>
-                    <div>
+                    <div style="min-width: 0;">
                       <div class="player-name">${esc(voter?.name || "Player")}</div>
-                      <div class="small-note">${esc(notes.join(" · "))}</div>
+                      <div class="reveal-guess-meta">
+                        ${guessPillHtml}
+                        ${notes.length > 0 ? `<span class="small-note">${esc(notes.join(" · "))}</span>` : ""}
+                      </div>
                     </div>
                   </div>
                   ${deltaHtml}
@@ -5045,19 +5508,31 @@ function renderRoundReveal(slip) {
       </div>
 
       <aside class="surface-panel">
-        <h2>Club standings</h2>
+        <h2>New club standings</h2>
         <p class="small-note">After round ${state.roundIndex + 1} of ${state.potOrder.length}</p>
         <ul class="leaderboard-list">
           ${board
             .map((p, i) => {
               const delta = latest?.pointDeltas?.[p.id] || 0;
+              const newRank = i + 1;
+              const oldRank = prevRankMap[p.id];
+              const rankDiff = oldRank ? oldRank - newRank : 0;
+              const rankMoveHtml =
+                rankDiff > 0
+                  ? `<span class="rank-move is-up" title="Moved up ${rankDiff}">▲${rankDiff}</span>`
+                  : rankDiff < 0
+                    ? `<span class="rank-move is-down" title="Moved down ${Math.abs(rankDiff)}">▼${Math.abs(rankDiff)}</span>`
+                    : "";
               return `
-              <li class="leaderboard-row">
+              <li class="leaderboard-row ${delta > 0 ? "is-scored" : ""}">
                 <div class="player-identity">
-                  <span class="leaderboard-rank">${i + 1}</span>
+                  <span class="leaderboard-rank">${newRank}</span>
                   <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
-                  <div>
-                    <div class="player-name">${esc(p.name)}</div>
+                  <div style="min-width: 0;">
+                    <div class="player-name" style="display: flex; align-items: center; gap: 6px;">
+                      <span>${esc(p.name)}</span>
+                      ${rankMoveHtml}
+                    </div>
                     <div class="small-note">${isHitster && state.hitsterStyle === "timeline" ? `${p.timelineCount} timeline ${p.timelineCount === 1 ? "card" : "cards"}` : `${p.correctCount} right`}${state.doubleDownEnabled ? ` · ${p.chipsLeft} ${p.chipsLeft === 1 ? "chip" : "chips"}` : ""}</div>
                   </div>
                 </div>
@@ -5079,13 +5554,22 @@ function renderRoundReveal(slip) {
   `;
 
   document.getElementById("btn-reveal-add-playlist")?.addEventListener("click", () => addSlipImmediatelyToPlaylist(slip));
+  document.getElementById("btn-replay-spotlight")?.addEventListener("click", () => {
+    clearRevealTimers();
+    runtime.revealStage = "spotlight";
+    runtime.revealAutoPaused = true;
+    playRevealChord();
+    render();
+  });
 
   document.getElementById("btn-next-round").addEventListener("click", () => {
+    clearRevealTimers();
     stopPreviewAudio();
     const hasNext = advanceToNextRound(state);
     if (hasNext) {
       playPaperDraw();
       runtime.blitzEndBeepedFor = null;
+      runtime.revealStage = "standings";
       persistAndRender({ clearVotes: true });
       autoPlayAndTrackSlip(getCurrentSlip(state));
     } else {
@@ -5263,23 +5747,38 @@ function renderFinished() {
 function getPhoneScreenSignature(room) {
   if (!room) return "none";
   const r = room.currentRound || {};
+  const isRound = room.phase === "round";
+  // Deliberately EXCLUDE room.mySlips.length and other players' lobby counts during "collect"
+  // so phone inputs & search results are NEVER wiped by background player joins or echo broadcasts!
   return [
     room.phase || "",
     room.gameVariant || "",
     room.songsPerPlayer || 0,
     room.isMrWhite ? "1" : "0",
     room.secretTheme || "",
-    room.mySlips ? room.mySlips.length : 0,
-    room.myVote || "",
+    room.myMrWhiteEliminated ? "1" : "0",
+    isRound ? (room.players ? room.players.length : 0) : "",
+    room.myMrWhiteEliminated ? (room.voteCount || 0) : "",
+    isRound ? (room.myVote || "") : "",
     r.subPhase || "",
     r.roundNumber || 0,
+    r.clueRound || 0,
+    r.revoteCount || 0,
     r.listenIndex || 0,
     r.revealed ? "1" : "0",
+    r.revealStage || "",
     r.pendingMrWhiteGuessId || "",
+    r.mrWhiteGuessText || "",
     room.showdown?.currentPrompt || "",
     room.showdown?.roundNumber || 0,
-    room.twist?.roundNumber || 0,
-    room.bingo?.currentIndex ?? "",
+    room.showdown?.listenIndex || 0,
+    room.showdown?.entries ? room.showdown.entries.length : 0,
+    room.twist?.twistType || "",
+    room.bingo?.callIndex ?? "",
+    room.bingo?.currentRevealed ? "1" : "0",
+    room.bingo?.myMarks ? room.bingo.myMarks.length : "",
+    room.bingo?.winners ? room.bingo.winners.length : "",
+    room.bingo?.myHasPattern ? "1" : "0",
   ].join("|");
 }
 
@@ -5291,6 +5790,7 @@ function isUserTypingInForm() {
 }
 
 async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
+  if (runtime.phoneJoining) return;
   const cleanPin = normalizePin(pin);
   const cleanName = String(name || "").trim().slice(0, 28);
   if (!cleanPin) {
@@ -5303,6 +5803,7 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
   }
 
   runtime.phoneJoining = true;
+  runtime.phoneJoinStatus = "Connecting to lobby...";
   runtime.phoneRoomPin = cleanPin;
   runtime.phonePlayerName = cleanName;
   render();
@@ -5310,8 +5811,14 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
   if (runtime.phoneClient) runtime.phoneClient.close();
 
   const client = new KahootRoomPlayer({
+    onProgress: (statusText) => {
+      runtime.phoneJoinStatus = statusText || "Joining...";
+      const btn = document.getElementById("btn-join-submit") || document.getElementById("btn-phone-join-submit");
+      if (btn) btn.textContent = runtime.phoneJoinStatus;
+    },
     onStateUpdate: (roomView) => {
-      const prevSig = getPhoneScreenSignature(runtime.phoneRoomView);
+      const prevRoom = runtime.phoneRoomView;
+      const prevSig = getPhoneScreenSignature(prevRoom);
       const nextSig = getPhoneScreenSignature(roomView);
       const wasDisconnected = runtime.phoneDisconnected;
       runtime.phoneRoomView = roomView;
@@ -5322,8 +5829,21 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
         playerName: runtime.phonePlayerName,
         draftSlips: runtime.phoneDraftSlips,
       });
-      // Never wipe text inputs or slam the mobile keyboard shut when another player joins/submits in the background!
-      if (!wasDisconnected && prevSig === nextSig && isUserTypingInForm()) {
+      // Skip full DOM rebuild whenever nothing visible on this phone screen changed!
+      // Prevents wiping text inputs, search results, or mobile keyboards on background broadcasts.
+      if (!wasDisconnected && prevSig === nextSig) {
+        return;
+      }
+      // Also protect active text entry on the same phase/subphase if only a background count shifted
+      const sameScreenPhase =
+        prevRoom?.phase === roomView.phase &&
+        prevRoom?.currentRound?.subPhase === roomView.currentRound?.subPhase;
+      if (
+        !wasDisconnected &&
+        sameScreenPhase &&
+        isUserTypingInForm() &&
+        (roomView.phase === "collect" || roomView.currentRound?.subPhase === "showdown_submit")
+      ) {
         return;
       }
       render();
@@ -5348,7 +5868,7 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
     runtime.phonePlayerId = res.player.id;
     runtime.phonePlayerName = res.player.name;
     runtime.phoneRoomView = res.room;
-    if (Array.isArray(res.room?.mySlips) && res.room.mySlips.length > 0) {
+    if (Array.isArray(res.room?.mySlips) && res.room.mySlips.length > 0 && runtime.phoneDraftSlips.length === 0) {
       runtime.phoneDraftSlips = [...res.room.mySlips];
     }
     savePhoneSession({
@@ -5372,6 +5892,7 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
     }
   } finally {
     runtime.phoneJoining = false;
+    runtime.phoneJoinStatus = "";
     render();
   }
 }
@@ -5408,7 +5929,7 @@ function renderPhoneClient() {
         <div class="kahoot-join-card">
           <form id="phone-join-form" style="display: flex; flex-direction: column; gap: 12px;">
             <input type="text" id="phone-name-input" class="text-input" placeholder="Your nickname" maxlength="28" value="${esc(runtime.phonePlayerName)}" required autocomplete="off" />
-            <button type="submit" class="btn-primary btn-block" ${runtime.phoneJoining ? "disabled" : ""}>${runtime.phoneJoining ? "Joining..." : "Enter"}</button>
+            <button type="submit" class="btn-primary btn-block" id="btn-phone-join-submit" ${runtime.phoneJoining ? "disabled" : ""}>${runtime.phoneJoining ? esc(runtime.phoneJoinStatus || "Joining...") : "Enter"}</button>
             <button type="button" class="text-btn" id="btn-cancel-pin-join">Back to PIN screen</button>
           </form>
         </div>
@@ -5521,12 +6042,11 @@ function renderPhoneClient() {
       }
     };
 
-    const phoneResultsWrap = document.getElementById("phone-search-results");
-    const phoneSearchBtn = document.getElementById("phone-search-btn");
     const phoneSearchInp = document.getElementById("phone-search-input");
 
     const bindPhonePickButtons = () => {
-      (phoneResultsWrap || dom.main).querySelectorAll("[data-pick-track]").forEach((btn) => {
+      const liveWrap = document.getElementById("phone-search-results") || dom.main;
+      liveWrap.querySelectorAll("[data-pick-track]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const t = runtime.searchResults[Number(btn.dataset.pickTrack)];
           if (!t) return;
@@ -5541,16 +6061,17 @@ function renderPhoneClient() {
     };
 
     const updatePhoneResultsInPlace = () => {
-      if (phoneResultsWrap) {
-        phoneResultsWrap.innerHTML = renderSearchResultsHtml();
+      const liveWrap = document.getElementById("phone-search-results");
+      const liveBtn = document.getElementById("phone-search-btn");
+      if (liveWrap) {
+        liveWrap.innerHTML = renderSearchResultsHtml();
         bindPhonePickButtons();
       }
-      if (phoneSearchBtn) phoneSearchBtn.textContent = runtime.searchLoading ? "..." : "Search";
+      if (liveBtn) liveBtn.textContent = runtime.searchLoading ? "..." : "Search";
     };
 
     const runPhoneSearch = async (q) => {
       const trimmed = String(q || "").trim();
-      runtime.searchQuery = trimmed;
       if (!trimmed) {
         runtime.searchResults = [];
         runtime.searchDoneEmpty = false;
@@ -5908,6 +6429,21 @@ function renderPhoneClient() {
         return;
       }
 
+      // Keep phones from spoiling during the host's brief suspense drumroll!
+      if (round.revealStage === "suspense") {
+        dom.main.innerHTML = `
+          <section class="handoff-stage">
+            ${reconnectBanner}
+            <p class="small-note">Round ${round.roundNumber} reveal</p>
+            <div class="reveal-mystery-orb" style="margin: 14px auto;" aria-hidden="true">?</div>
+            <h1>Watch the main screen!</h1>
+            <p>${room.gameVariant === "hitster" ? "Checking the release year..." : "Revealing who put this song in the pot..."}</p>
+          </section>
+        `;
+        wirePhoneReconnect();
+        return;
+      }
+
       const delta = round.myTotalDelta ?? 0;
       const bonusBadges = [];
       if (room.gameVariant === "hitster") {
@@ -5922,6 +6458,14 @@ function renderPhoneClient() {
           bonusBadges.push("Title bonus (+1)");
         }
         if (round.mySpeedBonus) bonusBadges.push("Fast Finger (+1)");
+      } else {
+        if (round.isMySong) {
+          bonusBadges.push(round.sneakyBonusEarned ? "Your song — sneaky pick bonus (+1)!" : "That was your song!");
+        } else if (round.myGuessCorrect) {
+          bonusBadges.push("You nailed it!");
+        } else if (room.myVote) {
+          bonusBadges.push("Not quite this time");
+        }
       }
       dom.main.innerHTML = `
         <section class="handoff-stage">
@@ -5929,7 +6473,7 @@ function renderPhoneClient() {
           <p class="small-note">Round ${round.roundNumber} reveal${round.releaseYear ? ` · ${round.releaseYear}` : ""}</p>
           <h1>${esc(room.gameVariant === "hitster" ? String(round.releaseYear || round.title) : round.ownerName || round.title)}</h1>
           <p><strong>${esc(round.title)}</strong> by ${esc(round.artist)}</p>
-          ${bonusBadges.length > 0 ? `<p class="small-note" style="color: ${delta > 0 ? "var(--accent)" : "var(--text-muted)"};">${esc(bonusBadges.join(" · "))}</p>` : ""}
+          ${bonusBadges.length > 0 ? `<p class="small-note" style="color: ${delta > 0 || round.myGuessCorrect ? "var(--accent)" : "var(--text-muted)"}; font-weight: 600;">${esc(bonusBadges.join(" · "))}</p>` : ""}
           <p class="small-note">Round: <strong>${delta >= 0 ? `+${delta}` : delta}</strong> · Total score: <strong>${room.scores?.[runtime.phonePlayerId] || 0}</strong>${room.gameVariant === "hitster" && room.hitsterStyle === "timeline" ? ` · Timeline: <strong>${Math.max(0, (room.myTimeline?.length || 1) - 1)}</strong> cards` : ""}</p>
         </section>
       `;

@@ -1144,8 +1144,20 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
     const current = entries[idx];
     const isLast = idx + 1 >= entries.length;
     const spotifyOpenUrl = current ? buildSpotifyOpenUrl(current) : "";
+    const slipKey = current?.id || current?.title || "";
+    const spotifyActiveOrStarting =
+      runtime.spotifyConnected &&
+      runtime.spotifyPlaybackSlipId === slipKey &&
+      (runtime.spotifyPlaybackState === "starting" || runtime.spotifyPlaybackState === "playing");
+    const showPreviewAudio = Boolean(current?.previewUrl && !spotifyActiveOrStarting);
+    const listenKey = `${sd.roundNumber}_${idx}_${slipKey}_${showPreviewAudio ? 1 : 0}`;
+    const existingSdListen = dom.main.querySelector("[data-sd-listen-key]");
+    if (existingSdListen && existingSdListen.dataset.sdListenKey === listenKey) {
+      return;
+    }
 
     dom.main.innerHTML = `
+      <div data-sd-listen-key="${esc(listenKey)}">
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
         <p class="small-note" style="margin: 0;">Prompt Showdown · Round ${sd.roundNumber} of ${sd.totalRounds} · Entry ${idx + 1} of ${entries.length}${esc(pinBadgeText)}</p>
         <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
@@ -1170,7 +1182,7 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
           </article>
 
           ${
-            current?.previewUrl
+            showPreviewAudio
               ? `<audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(current.previewUrl)}"></audio>`
               : ""
           }
@@ -1204,6 +1216,7 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
           ${!isLast ? `<button type="button" class="text-btn btn-block" id="btn-sd-skip-vote" style="margin-top: 8px;">Skip ahead to voting</button>` : ""}
         </aside>
       </section>
+      </div>
     `;
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
@@ -1278,8 +1291,22 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
           <div class="voting-header">
             <div>
               <h2>Votes (${votedCount} of ${state.players.length})</h2>
-              <p class="small-note">${state.mode === "room" ? "Players are voting on their phones (no self-votes)." : "Select each player's favorite pick (no self-votes)."}</p>
+              <p class="small-note">${
+                state.mode === "room"
+                  ? state.showLiveGuesses
+                    ? "Live votes are visible. You can also adjust a vote here."
+                    : "Votes stay hidden until reveal. Toggle Show guesses to view them."
+                  : "Select each player's favorite pick (no self-votes)."
+              }</p>
             </div>
+            ${
+              state.mode === "room"
+                ? `<label class="live-guesses-toggle" title="Show or hide what each player voted for">
+                    <span>Show guesses</span>
+                    <input type="checkbox" class="switch-input switch-input-sm" id="toggle-sd-live-guesses" ${state.showLiveGuesses ? "checked" : ""} />
+                  </label>`
+                : ""
+            }
           </div>
 
           <div class="voter-rows">
@@ -1287,7 +1314,22 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
               .map((voter) => {
                 const meta = state.currentVoteMeta[voter.id] || {};
                 const picked = meta.entryId || state.currentVotes[voter.id] || "";
+                const locked = Boolean(picked);
                 const chipsLeft = state.doubleDownChips[voter.id] ?? 0;
+
+                if (state.mode === "room" && !state.showLiveGuesses) {
+                  return `
+                    <div class="voter-status-row ${locked ? "is-voted" : ""}">
+                      <div class="player-identity">
+                        <span class="player-avatar" style="background-color: ${esc(voter.color)}">${esc(getInitials(voter.name))}</span>
+                        <span class="player-name">${esc(voter.name)}</span>
+                      </div>
+                      <span class="vote-status-pill ${locked ? "is-locked" : "is-waiting"}">
+                        ${locked ? "✓ Locked in" : "Waiting..."}
+                      </span>
+                    </div>`;
+                }
+
                 return `
                 <div class="voter-row-stack ${picked ? "is-voted" : ""}">
                   <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
@@ -1327,6 +1369,11 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
     `;
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+    document.getElementById("toggle-sd-live-guesses")?.addEventListener("change", (e) => {
+      state.showLiveGuesses = Boolean(e.target.checked);
+      helpers.saveGameState(state);
+      helpers.render();
+    });
     dom.main.querySelectorAll("[data-sd-preview]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const entry = entries[Number(btn.dataset.sdPreview)];
@@ -1960,6 +2007,12 @@ export function renderMusicBingoRound(state, runtime, helpers) {
   const hasMore = callIdx + 1 < queue.length;
   const spotifyOpenUrl = buildSpotifyOpenUrl(current);
   const winners = bingo.winners || [];
+  const slipKey = current?.id || current?.title || "";
+  const spotifyActiveOrStarting =
+    runtime.spotifyConnected &&
+    runtime.spotifyPlaybackSlipId === slipKey &&
+    (runtime.spotifyPlaybackState === "starting" || runtime.spotifyPlaybackState === "playing");
+  const showPreviewAudio = Boolean(current.previewUrl && !spotifyActiveOrStarting);
 
   // Pass & Play selected card viewer
   if (!runtime.bingoViewPlayerId || !state.players.some((p) => p.id === runtime.bingoViewPlayerId)) {
@@ -1971,12 +2024,81 @@ export function renderMusicBingoRound(state, runtime, helpers) {
   const passFalse = activePassPlayer ? bingo.lastFalseSquares?.[activePassPlayer.id] || [] : [];
   const passReadyToClaim = activePassPlayer && hasPlayerCompletedBingoPattern(state, activePassPlayer.id) && !winners.some((w) => w.playerId === activePassPlayer.id);
 
+  const renderBingoPlayersSidebarInner = () => `
+    <h2>Players' cards (${state.players.length})</h2>
+    <p class="small-note">Target: <strong>${esc(getBingoPatternLabel(state.bingoWinPattern))}</strong> · Pool: ${esc(bingo.poolLabel || "Playlist")}</p>
+
+    ${
+      winners.length > 0
+        ? `<div class="notice-banner is-success" style="margin-top: 12px;">
+            <strong>Bingo Winners:</strong>
+            ${winners.map((w) => `#${w.rank} ${esc(w.playerName)} (+${w.points} pts)`).join(" · ")}
+          </div>`
+        : ""
+    }
+
+    <ul class="leaderboard-list" style="margin-top: 12px;">
+      ${state.players
+        .map((p) => {
+          const marks = bingo.marks?.[p.id] || [];
+          const total = state.bingoGridSize * state.bingoGridSize;
+          const winEntry = winners.find((w) => w.playerId === p.id);
+          const patternReady = hasPlayerCompletedBingoPattern(state, p.id);
+          return `
+          <li class="leaderboard-row ${winEntry ? "is-correct" : ""}">
+            <div class="player-identity">
+              <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
+              <div>
+                <div class="player-name">${esc(p.name)}</div>
+                <div class="small-note">${marks.length} / ${total} daubed</div>
+              </div>
+            </div>
+            <span class="${winEntry || patternReady ? "reveal-points" : "small-note"}">
+              ${winEntry ? `🏆 BINGO #${winEntry.rank}` : patternReady ? "Ready to call!" : `${state.scores[p.id] || 0} pts`}
+            </span>
+          </li>`;
+        })
+        .join("")}
+    </ul>
+
+    <div style="margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px;">
+      <button type="button" class="btn-secondary btn-block" id="btn-bingo-finish">
+        ${winners.length > 0 ? "End game & show final podium" : "Finish Bingo early"}
+      </button>
+    </div>
+  `;
+
+  // Surgical in-place update while staying on the same Bingo track so audio never restarts when players daub!
+  const bingoStageKey = `${callIdx}_${revealed ? 1 : 0}_${showPreviewAudio ? 1 : 0}_${state.mode === "pass" ? runtime.bingoViewPlayerId : "room"}`;
+  const existingBingo = dom.main.querySelector("[data-bingo-stage]");
+  if (existingBingo && existingBingo.dataset.bingoStage === bingoStageKey && state.mode === "room") {
+    const eventWrap = document.getElementById("bingo-event-banner");
+    if (eventWrap) {
+      eventWrap.innerHTML = bingo.lastEvent
+        ? `<div class="notice-banner ${bingo.lastEvent.type === "bingo_win" ? "is-success" : ""}" style="font-weight: 600;">${esc(bingo.lastEvent.message)}</div>`
+        : "";
+    }
+    const sidebar = document.getElementById("bingo-players-sidebar");
+    if (sidebar) {
+      sidebar.innerHTML = renderBingoPlayersSidebarInner();
+      document.getElementById("btn-bingo-finish")?.addEventListener("click", () => {
+        stopPreviewAudio();
+        finishMusicBingoGame(state);
+        playRevealChord();
+        persistAndRender();
+      });
+    }
+    return;
+  }
+
   dom.main.innerHTML = `
+    <div data-bingo-stage="${esc(bingoStageKey)}">
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
       <p class="small-note" style="margin: 0;">Music Bingo (${state.bingoGridSize}×${state.bingoGridSize} · ${esc(getBingoPatternLabel(state.bingoWinPattern))}) · Track ${callIdx + 1} of ${queue.length}${esc(pinBadgeText)}</p>
       <button type="button" class="text-btn" id="btn-open-standings">Club standings</button>
     </div>
 
+    <div id="bingo-event-banner">
     ${
       bingo.lastEvent
         ? `<div class="notice-banner ${bingo.lastEvent.type === "bingo_win" ? "is-success" : ""}" style="font-weight: 600;">
@@ -1984,6 +2106,7 @@ export function renderMusicBingoRound(state, runtime, helpers) {
           </div>`
         : ""
     }
+    </div>
 
     <section class="workspace-grid">
       <div class="surface-panel playback-deck">
@@ -1999,7 +2122,7 @@ export function renderMusicBingoRound(state, runtime, helpers) {
         </article>
 
         ${
-          current.previewUrl
+          showPreviewAudio
             ? `<audio id="stage-preview-audio" class="preview-audio" controls autoplay src="${esc(current.previewUrl)}"></audio>`
             : ""
         }
@@ -2062,50 +2185,11 @@ export function renderMusicBingoRound(state, runtime, helpers) {
         </div>
       </div>
 
-      <aside class="surface-panel">
-        <h2>Players' cards (${state.players.length})</h2>
-        <p class="small-note">Target: <strong>${esc(getBingoPatternLabel(state.bingoWinPattern))}</strong> · Pool: ${esc(bingo.poolLabel || "Playlist")}</p>
-
-        ${
-          winners.length > 0
-            ? `<div class="notice-banner is-success" style="margin-top: 12px;">
-                <strong>Bingo Winners:</strong>
-                ${winners.map((w) => `#${w.rank} ${esc(w.playerName)} (+${w.points} pts)`).join(" · ")}
-              </div>`
-            : ""
-        }
-
-        <ul class="leaderboard-list" style="margin-top: 12px;">
-          ${state.players
-            .map((p) => {
-              const marks = bingo.marks?.[p.id] || [];
-              const total = state.bingoGridSize * state.bingoGridSize;
-              const winEntry = winners.find((w) => w.playerId === p.id);
-              const patternReady = hasPlayerCompletedBingoPattern(state, p.id);
-              return `
-              <li class="leaderboard-row ${winEntry ? "is-correct" : ""}">
-                <div class="player-identity">
-                  <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
-                  <div>
-                    <div class="player-name">${esc(p.name)}</div>
-                    <div class="small-note">${marks.length} / ${total} daubed</div>
-                  </div>
-                </div>
-                <span class="${winEntry || patternReady ? "reveal-points" : "small-note"}">
-                  ${winEntry ? `🏆 BINGO #${winEntry.rank}` : patternReady ? "Ready to call!" : `${state.scores[p.id] || 0} pts`}
-                </span>
-              </li>`;
-            })
-            .join("")}
-        </ul>
-
-        <div style="margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px;">
-          <button type="button" class="btn-secondary btn-block" id="btn-bingo-finish">
-            ${winners.length > 0 ? "End game & show final podium" : "Finish Bingo early"}
-          </button>
-        </div>
+      <aside class="surface-panel" id="bingo-players-sidebar">
+        ${renderBingoPlayersSidebarInner()}
       </aside>
     </section>
+    </div>
   `;
 
   document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
@@ -2242,12 +2326,11 @@ export function renderPhoneNewModeRound(room, runtime, helpers) {
         }
       };
 
-      const sdResultsWrap = document.getElementById("phone-sd-search-results");
-      const sdSearchBtn = document.getElementById("phone-sd-search-btn");
       const inp = document.getElementById("phone-sd-search-input");
 
       const bindSdPickButtons = () => {
-        (sdResultsWrap || dom.main).querySelectorAll("[data-pick-track]").forEach((btn) => {
+        const liveWrap = document.getElementById("phone-sd-search-results") || dom.main;
+        liveWrap.querySelectorAll("[data-pick-track]").forEach((btn) => {
           btn.addEventListener("click", async () => {
             const t = runtime.searchResults[Number(btn.dataset.pickTrack)];
             if (!t) return;
@@ -2262,16 +2345,17 @@ export function renderPhoneNewModeRound(room, runtime, helpers) {
       };
 
       const updateSdResults = () => {
-        if (sdResultsWrap) {
-          sdResultsWrap.innerHTML = renderSearchResultsHtml();
+        const liveWrap = document.getElementById("phone-sd-search-results");
+        const liveBtn = document.getElementById("phone-sd-search-btn");
+        if (liveWrap) {
+          liveWrap.innerHTML = renderSearchResultsHtml();
           bindSdPickButtons();
         }
-        if (sdSearchBtn) sdSearchBtn.textContent = runtime.searchLoading ? "..." : "Search";
+        if (liveBtn) liveBtn.textContent = runtime.searchLoading ? "..." : "Search";
       };
 
       const runSearch = async (q) => {
         const trimmed = String(q || "").trim();
-        runtime.searchQuery = trimmed;
         if (!trimmed) {
           runtime.searchResults = [];
           runtime.searchDoneEmpty = false;

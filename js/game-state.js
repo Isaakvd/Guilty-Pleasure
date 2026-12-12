@@ -115,6 +115,7 @@ export function createInitialState() {
     // Guilty Pot settings
     songsPerPlayer: 2,
     votingStyle: "table", // table | secret (Pass & Play only)
+    showLiveGuesses: false, // Hide individual player guesses on host screen while voting (toggleable)
     sneakyBonus: true,
     hideTitleUntilReveal: false,
     // Hitster settings
@@ -1291,10 +1292,16 @@ export function revealCurrentRound(state) {
   const guessWhoActive = state.gameVariant === "guilty_pot" || (hitsterMode && state.hitsterSource === "players" && state.hitsterAlsoGuessOwner);
 
   const pointDeltas = {};
+  const prevScores = {};
   for (const p of state.players) {
     ensurePlayerExtras(state, p.id);
     pointDeltas[p.id] = 0;
+    prevScores[p.id] = state.scores[p.id] || 0;
   }
+  const prevRankMap = {};
+  getSortedLeaderboard(state).forEach((p, idx) => {
+    prevRankMap[p.id] = idx + 1;
+  });
 
   let correctGuessers = 0;
   const voteBreakdown = [];
@@ -1456,6 +1463,8 @@ export function revealCurrentRound(state) {
     votes: { ...state.currentVotes },
     voteBreakdown,
     pointDeltas,
+    prevScores,
+    prevRankMap,
     correctGuessers,
     sneakyAwarded,
   };
@@ -1849,10 +1858,16 @@ export function finalizeMrWhiteScoring(state, mrWhiteGuessedTarget) {
   state.mrWhite.mrWhiteGuessedTheme = Boolean(mrWhiteGuessedTarget);
 
   const pointDeltas = {};
+  const prevScores = {};
   for (const p of state.players) {
     ensurePlayerExtras(state, p.id);
     pointDeltas[p.id] = 0;
+    prevScores[p.id] = state.scores[p.id] || 0;
   }
+  const prevRankMap = {};
+  getSortedLeaderboard(state).forEach((p, idx) => {
+    prevRankMap[p.id] = idx + 1;
+  });
 
   const voteBreakdown = [];
   for (const voter of state.players) {
@@ -2368,10 +2383,16 @@ export function revealShowdownRound(state) {
     .filter(Boolean);
 
   const pointDeltas = {};
+  const prevScores = {};
   for (const p of state.players) {
     ensurePlayerExtras(state, p.id);
     pointDeltas[p.id] = 0;
+    prevScores[p.id] = state.scores[p.id] || 0;
   }
+  const prevRankMap = {};
+  getSortedLeaderboard(state).forEach((p, idx) => {
+    prevRankMap[p.id] = idx + 1;
+  });
 
   // +2 points per vote received, +1 champion bonus to top pick(s)
   for (const e of entries) {
@@ -2658,10 +2679,16 @@ export function revealTwistRound(state) {
 
   const isDouble = round.twistType === "double" && round.trackB;
   const pointDeltas = {};
+  const prevScores = {};
   for (const p of state.players) {
     ensurePlayerExtras(state, p.id);
     pointDeltas[p.id] = 0;
+    prevScores[p.id] = state.scores[p.id] || 0;
   }
+  const prevRankMap = {};
+  getSortedLeaderboard(state).forEach((p, idx) => {
+    prevRankMap[p.id] = idx + 1;
+  });
 
   let correctGuessers = 0;
   const voteBreakdown = [];
