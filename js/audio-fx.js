@@ -147,3 +147,19 @@ export function playTimerEnd() {
     osc.stop(t + 0.2);
   });
 }
+
+export function playCountdownTick(isFinal = false) {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = "triangle";
+  osc.frequency.setValueAtTime(isFinal ? 740 : 540, now);
+  osc.frequency.exponentialRampToValueAtTime(isFinal ? 880 : 480, now + 0.06);
+  gain.gain.setValueAtTime(isFinal ? 0.065 : 0.045, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+  osc.connect(gain).connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + 0.085);
+}

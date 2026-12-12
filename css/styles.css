@@ -3070,3 +3070,190 @@ p:last-child {
 .phone-sync-line.is-pending {
   color: #f5b82e;
 }
+
+/* ==========================================================================
+   Top Live Vote Status Dock & Optional Auto-Reveal Countdown
+   ========================================================================== */
+
+.vote-dock {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.vote-dock.is-all-in {
+  border-color: rgba(30, 215, 96, 0.55);
+  background-color: rgba(30, 215, 96, 0.08);
+}
+
+.vote-dock.is-countdown {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(30, 215, 96, 0.25);
+}
+
+.vote-dock-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.vote-dock-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.vote-dock-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background-color: #f5b82e;
+  flex-shrink: 0;
+}
+
+.vote-dock-dot.is-all-in {
+  background-color: var(--accent);
+  box-shadow: 0 0 8px rgba(30, 215, 96, 0.7);
+}
+
+.vote-dock-count {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.vote-dock-count.is-all-in {
+  color: var(--accent);
+}
+
+.vote-dock-countdown-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  background-color: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.84rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.vote-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.vote-dock-auto-toggle {
+  margin: 0;
+}
+
+.vote-dock-btn {
+  min-height: 36px;
+  padding: 0 15px;
+  font-size: var(--text-sm);
+}
+
+.vote-dock-progress {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.vote-dock-progress-fill {
+  height: 100%;
+  background-color: var(--accent);
+  border-radius: 999px;
+  transition: width 100ms linear;
+}
+
+.vote-dock-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.vote-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 5px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+  color: var(--text-muted);
+  transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.vote-chip.is-locked {
+  border-color: rgba(30, 215, 96, 0.45);
+  background-color: var(--accent-soft);
+  color: var(--text);
+}
+
+.vote-chip-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.65rem;
+  font-weight: 800;
+  color: #0b0f0d;
+  flex-shrink: 0;
+}
+
+.vote-chip-name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vote-chip-mark {
+  font-size: 0.78rem;
+  font-weight: 800;
+}
+
+.vote-chip.is-locked .vote-chip-mark {
+  color: var(--accent);
+}
+
+.voter-rows.is-compact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.voter-rows.is-compact-grid .voter-status-row {
+  padding: 8px 10px;
+  gap: 8px;
+}
+
+@media (max-width: 600px) {
+  .vote-dock {
+    padding: 12px 14px;
+  }
+
+  .vote-dock-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+}

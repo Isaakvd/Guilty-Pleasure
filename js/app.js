@@ -132,6 +132,7 @@ import {
 } from "./new-modes.js";
 import {
   isMuted,
+  playCountdownTick,
   playPaperDraw,
   playRevealChord,
   playRevealSuspense,
@@ -223,6 +224,15 @@ const runtime = {
   // Blitz timer ticker
   blitzInterval: null,
   blitzEndBeepedFor: null,
+  // Optional auto-reveal countdown when everyone locks in
+  autoRevealInterval: null,
+  autoRevealRoundKey: null,
+  autoRevealEndsAt: 0,
+  autoRevealDurationSec: 0,
+  autoRevealLastSecShown: null,
+  autoRevealCancelledFor: null,
+  autoRevealCallback: null,
+  lastAutoRevealSeconds: 5,
   // Secret pass-around & phone voting drafts
   secretVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, doubleDown: false },
   phoneVoteDraft: { guessedPlayerId: "", yearGuess: 2000, timelineSlot: null, artistGuess: "", titleGuess: "", doubleDown: false, roundKey: "" },
@@ -411,6 +421,238 @@ function ensureBlitzTicker() {
       if (!runtime.isPhoneClient) playTimerEnd();
     }
   }, 250);
+}
+
+function getActiveVotingRoundKey() {
+  if (state.phase !== "round") return null;
+  if ((state.gameVariant === "guilty_pot" || state.gameVariant === "hitster") && state.roundSubPhase === "playing") {
+    return `${state.gameVariant}_${state.roundIndex}_${state.potOrder?.[state.roundIndex] || ""}`;
+  }
+  if (state.gameVariant === "mr_white" && state.roundSubPhase === "mrwhite_vote") {
+    return `mrw_${state.mrWhite?.roundNumber || 1}_${state.mrWhite?.clueRound || 1}_${state.mrWhite?.revoteCount || 0}`;
+  }
+  if (state.gameVariant === "prompt_showdown" && state.roundSubPhase === "showdown_vote") {
+    return `sd_${state.showdown?.roundNumber || 1}`;
+  }
+  if (state.gameVariant === "audio_twist" && state.roundSubPhase === "playing") {
+    return `tw_${state.roundIndex}`;
+  }
+  return null;
+}
+
+function clearAutoRevealCountdown({ keepCancelled = false } = {}) {
+  if (runtime.autoRevealInterval) {
+    window.clearInterval(runtime.autoRevealInterval);
+    runtime.autoRevealInterval = null;
+  }
+  runtime.autoRevealRoundKey = null;
+  runtime.autoRevealEndsAt = 0;
+  runtime.autoRevealDurationSec = 0;
+  runtime.autoRevealLastSecShown = null;
+  runtime.autoRevealCallback = null;
+  if (!keepCancelled) {
+    runtime.autoRevealCancelledFor = null;
+  }
+}
+
+function tickAutoRevealCountdown() {
+  const activeKey = getActiveVotingRoundKey();
+  if (
+    runtime.isPhoneClient ||
+    !activeKey ||
+    activeKey !== runtime.autoRevealRoundKey ||
+    !(Number(state.autoRevealSeconds) > 0)
+  ) {
+    clearAutoRevealCountdown({ keepCancelled: true });
+    return;
+  }
+
+  const remainingMs = Math.max(0, runtime.autoRevealEndsAt - Date.now());
+  const durationMs = Math.max(1000, (runtime.autoRevealDurationSec || 5) * 1000);
+  const remainingSec = Math.ceil(remainingMs / 1000);
+  const pct = Math.max(0, Math.min(100, (remainingMs / durationMs) * 100));
+
+  const secEl = document.querySelector("[data-autoreveal-sec]");
+  if (secEl) secEl.textContent = `${remainingSec}s`;
+  const fillEl = document.querySelector("[data-autoreveal-fill]");
+  if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+
+  if (remainingSec > 0 && remainingSec !== runtime.autoRevealLastSecShown) {
+    runtime.autoRevealLastSecShown = remainingSec;
+    playCountdownTick(remainingSec === 1);
+  }
+
+  if (remainingMs <= 0) {
+    const cb = runtime.autoRevealCallback;
+    clearAutoRevealCountdown();
+    if (typeof cb === "function") cb();
+  }
+}
+
+function syncAutoRevealCountdown({ roundKey, votedCount, totalCount, onTrigger }) {
+  const configuredSec = Number(state.autoRevealSeconds) || 0;
+  if (configuredSec > 0) {
+    runtime.lastAutoRevealSeconds = configuredSec;
+  }
+
+  const allVoted = totalCount > 0 && votedCount >= totalCount;
+
+  if (runtime.autoRevealRoundKey && runtime.autoRevealRoundKey !== roundKey) {
+    clearAutoRevealCountdown({ keepCancelled: false });
+  }
+
+  if (!allVoted) {
+    clearAutoRevealCountdown({ keepCancelled: false });
+    return { active: false, allVoted: false, cancelled: false, remainingSec: 0, pct: 0 };
+  }
+
+  if (configuredSec <= 0 || runtime.autoRevealCancelledFor === roundKey) {
+    clearAutoRevealCountdown({ keepCancelled: true });
+    return {
+      active: false,
+      allVoted: true,
+      cancelled: runtime.autoRevealCancelledFor === roundKey,
+      remainingSec: 0,
+      pct: 0,
+    };
+  }
+
+  runtime.autoRevealCallback = onTrigger;
+
+  if (!runtime.autoRevealInterval || runtime.autoRevealRoundKey !== roundKey) {
+    clearAutoRevealCountdown({ keepCancelled: true });
+    runtime.autoRevealRoundKey = roundKey;
+    runtime.autoRevealDurationSec = configuredSec;
+    runtime.autoRevealEndsAt = Date.now() + configuredSec * 1000;
+    runtime.autoRevealLastSecShown = configuredSec;
+    runtime.autoRevealCallback = onTrigger;
+    playCountdownTick(configuredSec === 1);
+    runtime.autoRevealInterval = window.setInterval(tickAutoRevealCountdown, 100);
+  }
+
+  const remainingMs = Math.max(0, runtime.autoRevealEndsAt - Date.now());
+  const durationMs = Math.max(1000, (runtime.autoRevealDurationSec || configuredSec) * 1000);
+  return {
+    active: true,
+    allVoted: true,
+    cancelled: false,
+    remainingSec: Math.max(1, Math.ceil(remainingMs / 1000)),
+    pct: Math.max(0, Math.min(100, (remainingMs / durationMs) * 100)),
+  };
+}
+
+function renderVoteStatusBarHtml({
+  voters,
+  revealLabel = "Reveal",
+  canReveal = false,
+  countdown = null,
+}) {
+  const list = Array.isArray(voters) ? voters : state.players;
+  const votedIds = new Set(
+    list
+      .filter((p) => Boolean(state.currentVotes[p.id]))
+      .map((p) => p.id)
+  );
+  const votedCount = votedIds.size;
+  const totalCount = list.length;
+  const remainingCount = Math.max(0, totalCount - votedCount);
+  const allVoted = totalCount > 0 && votedCount >= totalCount;
+  const isCounting = Boolean(countdown?.active);
+  const autoSec = Number(state.autoRevealSeconds) || 0;
+  const displayAutoSec = autoSec > 0 ? autoSec : runtime.lastAutoRevealSeconds || 5;
+
+  const statusHtml = isCounting
+    ? `<span class="vote-dock-dot is-all-in" aria-hidden="true"></span>
+       <strong class="vote-dock-count is-all-in">Everyone locked in!</strong>
+       <span class="vote-dock-countdown-pill">Revealing in <strong data-autoreveal-sec>${countdown.remainingSec}s</strong></span>`
+    : allVoted
+      ? `<span class="vote-dock-dot is-all-in" aria-hidden="true"></span>
+         <strong class="vote-dock-count is-all-in">Everyone locked in (${votedCount}/${totalCount})</strong>`
+      : `<span class="vote-dock-dot" aria-hidden="true"></span>
+         <strong class="vote-dock-count">${votedCount} / ${totalCount} locked in</strong>
+         <span class="small-note">${remainingCount} waiting</span>`;
+
+  return `
+    <div class="vote-dock ${allVoted ? "is-all-in" : ""} ${isCounting ? "is-countdown" : ""}">
+      <div class="vote-dock-top">
+        <div class="vote-dock-status">
+          ${statusHtml}
+        </div>
+        <div class="vote-dock-actions">
+          <label class="live-guesses-toggle vote-dock-auto-toggle" title="Automatically count down and reveal once every player locks in">
+            <span>Auto (${displayAutoSec}s)</span>
+            <input type="checkbox" class="switch-input switch-input-sm" data-vote-dock-auto-toggle ${autoSec > 0 ? "checked" : ""} />
+          </label>
+          ${
+            isCounting
+              ? `<button type="button" class="btn-secondary vote-dock-btn" data-vote-dock-cancel>Cancel</button>
+                 <button type="button" class="btn-primary vote-dock-btn" data-vote-dock-reveal>Reveal now</button>`
+              : `<button type="button" class="${allVoted ? "btn-primary" : "btn-secondary"} vote-dock-btn" data-vote-dock-reveal ${canReveal ? "" : "disabled"}>
+                   ${esc(allVoted ? "Reveal now" : revealLabel)}
+                 </button>`
+          }
+        </div>
+      </div>
+
+      ${
+        isCounting
+          ? `<div class="vote-dock-progress" aria-hidden="true">
+               <div class="vote-dock-progress-fill" data-autoreveal-fill style="width: ${(countdown.pct ?? 100).toFixed(1)}%;"></div>
+             </div>`
+          : ""
+      }
+
+      ${
+        list.length > 0
+          ? `<div class="vote-dock-chips" aria-label="Player vote status">
+               ${list
+                 .map((p) => {
+                   const locked = votedIds.has(p.id);
+                   return `
+                     <span class="vote-chip ${locked ? "is-locked" : "is-waiting"}">
+                       <span class="vote-chip-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
+                       <span class="vote-chip-name">${esc(p.name)}</span>
+                       <span class="vote-chip-mark" aria-hidden="true">${locked ? "✓" : "…"}</span>
+                     </span>`;
+                 })
+                 .join("")}
+             </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function wireVoteStatusBar({ roundKey, onReveal, onRerender }) {
+  const dock = document.getElementById("round-vote-status-bar");
+  if (!dock) return;
+
+  dock.querySelector("[data-vote-dock-auto-toggle]")?.addEventListener("change", (e) => {
+    if (e.target.checked) {
+      state.autoRevealSeconds = runtime.lastAutoRevealSeconds || 5;
+      if (runtime.autoRevealCancelledFor === roundKey) {
+        runtime.autoRevealCancelledFor = null;
+      }
+    } else {
+      state.autoRevealSeconds = 0;
+      clearAutoRevealCountdown({ keepCancelled: false });
+    }
+    saveGameState(state);
+    if (typeof onRerender === "function") onRerender();
+    else render();
+  });
+
+  dock.querySelector("[data-vote-dock-cancel]")?.addEventListener("click", () => {
+    runtime.autoRevealCancelledFor = roundKey;
+    clearAutoRevealCountdown({ keepCancelled: true });
+    if (typeof onRerender === "function") onRerender();
+    else render();
+  });
+
+  dock.querySelector("[data-vote-dock-reveal]")?.addEventListener("click", () => {
+    clearAutoRevealCountdown();
+    if (typeof onReveal === "function") onReveal();
+  });
 }
 
 function persistAndRender({ clearVotes = false, clearSubmissions = false } = {}) {
@@ -1777,6 +2019,10 @@ function getNewModeHelpers() {
     stopPreviewAudio,
     autoPlayAndTrackSlip,
     renderBlitzBarHtml,
+    renderVoteStatusBarHtml,
+    wireVoteStatusBar,
+    syncAutoRevealCountdown,
+    clearAutoRevealCountdown,
     renderSearchResultsHtml,
     wireSongEntryListeners,
     wirePhoneReconnect,
@@ -2027,8 +2273,13 @@ function closeHostRoom() {
 function render() {
   updateTopbarNav();
   if (runtime.isPhoneClient) {
+    clearAutoRevealCountdown();
     renderPhoneClient();
     return;
+  }
+
+  if (!getActiveVotingRoundKey()) {
+    clearAutoRevealCountdown();
   }
 
   switch (state.phase) {
@@ -2748,7 +2999,25 @@ function renderDedicatedModeSetup() {
           <div style="margin-top: 16px;">
             ${
               variant !== "music_bingo"
-                ? `<label class="switch-row">
+                ? `<div class="field" style="margin-bottom: 14px;">
+                    <label>Auto-reveal countdown when everyone votes</label>
+                    <div class="segmented" role="radiogroup" aria-label="Auto-reveal countdown">
+                      ${[
+                        { v: 0, l: "Off" },
+                        { v: 3, l: "3s" },
+                        { v: 5, l: "5s" },
+                        { v: 8, l: "8s" },
+                      ]
+                        .map(
+                          (o) => `
+                        <input type="radio" name="autoRevealSeconds" id="autorev-${o.v}" value="${o.v}" ${(Number(state.autoRevealSeconds) || 0) === o.v ? "checked" : ""} />
+                        <label for="autorev-${o.v}">${o.l}</label>`
+                        )
+                        .join("")}
+                    </div>
+                    <p class="small-note" style="margin-top: 6px;">Optional: starts an automatic countdown to reveal once every player locks in.</p>
+                  </div>
+                  <label class="switch-row">
                     <span class="switch-copy">
                       <span class="switch-title">Show live guesses on main screen</span>
                       <span class="switch-desc">${isLiveLobby ? "Off by default so players only see who locked in, not what they guessed." : "In Pass & Play, keep on to enter votes on this screen, or turn off to hide them."}</span>
@@ -2937,6 +3206,15 @@ function renderDedicatedModeSetup() {
   dom.main.querySelectorAll('input[name="timerSeconds"]').forEach((r) => {
     r.addEventListener("change", (e) => {
       state.timerSeconds = Number(e.target.value);
+      persistAndRender();
+    });
+  });
+
+  dom.main.querySelectorAll('input[name="autoRevealSeconds"]').forEach((r) => {
+    r.addEventListener("change", (e) => {
+      const sec = Number(e.target.value) || 0;
+      state.autoRevealSeconds = sec;
+      if (sec > 0) runtime.lastAutoRevealSeconds = sec;
       persistAndRender();
     });
   });
@@ -3633,7 +3911,18 @@ function renderCollectRoomHost() {
         <p>${instruction}</p>
 
         <div class="section-block">
-          <h2>Connected players (${state.players.length})</h2>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+            <h2 style="margin: 0;">Connected players (${state.players.length})</h2>
+            ${
+              submitSongs && state.players.length > 0
+                ? (() => {
+                    const doneCount = state.players.filter((p) => getSlipsByPlayer(state, p.id).length >= required).length;
+                    const allDone = doneCount === state.players.length;
+                    return `<span class="vote-status-pill ${allDone ? "is-locked" : "is-waiting"}">${allDone ? `✓ All ${doneCount}/${state.players.length} ready` : `${doneCount} / ${state.players.length} ready`}</span>`;
+                  })()
+                : ""
+            }
+          </div>
           ${
             state.players.length > 0
               ? `<ul class="leaderboard-list">
@@ -4285,12 +4574,38 @@ function renderMrWhiteRound() {
   if (state.roundSubPhase === "mrwhite_vote") {
     const aliveIds = isClassic ? mrw.aliveIds || [] : state.players.map((p) => p.id);
     const aliveSet = new Set(aliveIds);
+    const alivePlayers = state.players.filter((p) => aliveSet.has(p.id));
     const eligibleTargets = isClassic ? getMrWhiteEligibleTargets(state) : state.players.map((p) => p.id);
     const isRevote = isClassic && (mrw.tieCandidates?.length || 0) > 0;
     const tiedNames = isRevote
       ? mrw.tieCandidates.map((id) => getPlayerById(state, id)?.name).filter(Boolean).join(" & ")
       : "";
     const votedCount = Object.keys(state.currentVotes).filter((vid) => aliveSet.has(vid)).length;
+    const mrwRoundKey = getActiveVotingRoundKey();
+
+    const triggerMrWhiteReveal = () => {
+      clearAutoRevealCountdown();
+      if (isClassic) {
+        const res = tallyMrWhiteEliminationVote(state);
+        if (!res.ok) {
+          showToast(res.error || "Cast at least one vote first.", "error");
+          return;
+        }
+        playRevealChord();
+        persistAndRender({ clearVotes: true });
+      } else {
+        revealMrWhiteVote(state);
+        playRevealChord();
+        persistAndRender();
+      }
+    };
+
+    const countdown = syncAutoRevealCountdown({
+      roundKey: mrwRoundKey,
+      votedCount,
+      totalCount: alivePlayers.length,
+      onTrigger: triggerMrWhiteReveal,
+    });
 
     dom.main.innerHTML = `
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
@@ -4299,6 +4614,15 @@ function renderMrWhiteRound() {
       </div>
 
       ${renderBlitzBarHtml(state.timerSeconds, state.roundStartedAt)}
+
+      <div id="round-vote-status-bar">
+        ${renderVoteStatusBarHtml({
+          voters: alivePlayers,
+          revealLabel: isClassic ? "Tally votes" : "Unmask",
+          canReveal: votedCount > 0,
+          countdown,
+        })}
+      </div>
 
       <section class="surface-panel" style="max-width: 680px; margin: 0 auto;">
         ${
@@ -4340,23 +4664,11 @@ function renderMrWhiteRound() {
     `;
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+    wireVoteStatusBar({ roundKey: mrwRoundKey, onReveal: triggerMrWhiteReveal, onRerender: render });
     wireVotingListeners();
-    document.getElementById("btn-mrwhite-reveal").addEventListener("click", () => {
-      if (isClassic) {
-        const res = tallyMrWhiteEliminationVote(state);
-        if (!res.ok) {
-          showToast(res.error || "Cast at least one vote first.", "error");
-          return;
-        }
-        playRevealChord();
-        persistAndRender({ clearVotes: true });
-      } else {
-        revealMrWhiteVote(state);
-        playRevealChord();
-        persistAndRender();
-      }
-    });
+    document.getElementById("btn-mrwhite-reveal").addEventListener("click", triggerMrWhiteReveal);
     document.getElementById("btn-mrw-skip-revote")?.addEventListener("click", () => {
+      clearAutoRevealCountdown();
       skipMrWhiteTieElimination(state);
       playPaperDraw();
       persistAndRender({ clearVotes: true });
@@ -4978,9 +5290,14 @@ function startRoundRevealSequence(slip) {
   }, 850);
 }
 
-function wireRoundVotingPanel(slip) {
+function wireRoundVotingPanel(slip, onReveal) {
   wireVotingListeners();
   document.getElementById("btn-reveal-owner")?.addEventListener("click", () => {
+    if (typeof onReveal === "function") {
+      onReveal();
+      return;
+    }
+    clearAutoRevealCountdown();
     revealCurrentRound(state);
     startRoundRevealSequence(slip);
   });
@@ -4995,14 +5312,35 @@ function renderRoundPlaying(slip, pinBadgeText) {
   const spotifyEmbedUrl = buildSpotifyEmbedUrl(slip);
   const youtubeWatchUrl = isYouTube ? buildYouTubeWatchUrl(slip.youtubeId) : buildYouTubeSearchUrl(slip);
   const qrTargetUrl = isYouTube ? youtubeWatchUrl : spotifyOpenUrl;
-  const votedCount = Object.keys(state.currentVotes).length;
+  const votedCount = state.players.filter((p) => Boolean(state.currentVotes[p.id])).length;
   const isInPlaylist = (state.addedToPlaylistSlipIds || []).includes(slip.id);
+  const voteRoundKey = getActiveVotingRoundKey();
+
+  const triggerReveal = () => {
+    clearAutoRevealCountdown();
+    revealCurrentRound(state);
+    startRoundRevealSequence(slip);
+  };
+
+  const countdown = syncAutoRevealCountdown({
+    roundKey: voteRoundKey,
+    votedCount,
+    totalCount: state.players.length,
+    onTrigger: triggerReveal,
+  });
 
   const voteTitle = isHitster
     ? state.hitsterStyle === "timeline"
       ? "Place this song on your timeline"
       : "Guess the release year"
     : "Who put this song in the pot?";
+
+  const voteBarHtml = renderVoteStatusBarHtml({
+    voters: state.players,
+    revealLabel: isHitster ? "Reveal year" : "Reveal",
+    canReveal: votedCount > 0,
+    countdown,
+  });
 
   const mediaState = getRoundMediaState(slip, isYouTube, blind, spotifyEmbedUrl);
   const stageKey = `${slip.id || state.roundIndex}_${blind ? 1 : 0}`;
@@ -5011,10 +5349,16 @@ function renderRoundPlaying(slip, pinBadgeText) {
   // Surgical in-place update when staying on the same playing track:
   // NEVER destroys/restarts <audio>, YouTube iframe, or Spotify embed when players vote or join!
   if (existingStage && existingStage.dataset.playingStage === stageKey) {
+    const statusBar = document.getElementById("round-vote-status-bar");
+    if (statusBar) {
+      statusBar.innerHTML = voteBarHtml;
+      wireVoteStatusBar({ roundKey: voteRoundKey, onReveal: triggerReveal, onRerender: () => renderRoundPlaying(slip, pinBadgeText) });
+    }
+
     const votingPanel = document.getElementById("round-voting-panel");
     if (votingPanel) {
       votingPanel.innerHTML = renderRoundVotingPanelHtml(slip, isHitster, voteTitle, votedCount);
-      wireRoundVotingPanel(slip);
+      wireRoundVotingPanel(slip, triggerReveal);
     }
 
     const toolbarWrap = document.getElementById("round-spotify-toolbar");
@@ -5043,6 +5387,8 @@ function renderRoundPlaying(slip, pinBadgeText) {
       </div>
 
       ${renderBlitzBarHtml(state.timerSeconds, state.roundStartedAt)}
+
+      <div id="round-vote-status-bar">${voteBarHtml}</div>
 
       <section class="workspace-grid">
         <div class="surface-panel playback-deck">
@@ -5098,8 +5444,9 @@ function renderRoundPlaying(slip, pinBadgeText) {
   }
 
   document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+  wireVoteStatusBar({ roundKey: voteRoundKey, onReveal: triggerReveal, onRerender: () => renderRoundPlaying(slip, pinBadgeText) });
   wireRoundSpotifyToolbar(slip);
-  wireRoundVotingPanel(slip);
+  wireRoundVotingPanel(slip, triggerReveal);
 }
 
 function renderVotingAreaHtml(
@@ -5132,7 +5479,7 @@ function renderVotingAreaHtml(
   if (hideGuesses) {
     return `
       <p class="small-note" style="margin-bottom: 12px;">Guesses stay hidden on the main screen until reveal. Toggle <strong>Show guesses</strong> above if you want to view or enter them manually.</p>
-      <div class="voter-rows">
+      <div class="voter-rows is-compact-grid">
         ${voters
           .map((voter) => {
             const locked = Boolean(state.currentVotes[voter.id]);

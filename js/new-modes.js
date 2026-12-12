@@ -921,6 +921,10 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
     stopPreviewAudio,
     autoPlayAndTrackSlip,
     renderBlitzBarHtml,
+    renderVoteStatusBarHtml,
+    wireVoteStatusBar,
+    syncAutoRevealCountdown,
+    clearAutoRevealCountdown,
     renderSearchResultsHtml,
     wireSongEntryListeners,
     showToast,
@@ -1252,7 +1256,23 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
   // 3) VOTE PHASE
   if (sub === "showdown_vote") {
     const entries = sd.entries || [];
-    const votedCount = Object.keys(state.currentVotes).length;
+    const votedCount = state.players.filter((p) => Boolean(state.currentVotes[p.id])).length;
+    const sdRoundKey = `sd_${sd.roundNumber || 1}`;
+
+    const triggerSdReveal = () => {
+      clearAutoRevealCountdown?.();
+      stopPreviewAudio();
+      revealShowdownRound(state);
+      playRevealChord();
+      persistAndRender();
+    };
+
+    const countdown = syncAutoRevealCountdown?.({
+      roundKey: sdRoundKey,
+      votedCount,
+      totalCount: state.players.length,
+      onTrigger: triggerSdReveal,
+    });
 
     dom.main.innerHTML = `
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
@@ -1261,6 +1281,15 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
       </div>
 
       ${renderBlitzBarHtml(state.timerSeconds, state.roundStartedAt)}
+
+      <div id="round-vote-status-bar">
+        ${renderVoteStatusBarHtml({
+          voters: state.players,
+          revealLabel: "Reveal winner",
+          canReveal: votedCount > 0,
+          countdown,
+        })}
+      </div>
 
       <div class="prompt-banner-card is-compact" style="margin-bottom: 18px;">
         <span class="prompt-eyebrow">Vote for the best fit!</span>
@@ -1305,7 +1334,7 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
             </label>
           </div>
 
-          <div class="voter-rows">
+          <div class="voter-rows ${!state.showLiveGuesses ? "is-compact-grid" : ""}">
             ${state.players
               .map((voter) => {
                 const meta = state.currentVoteMeta[voter.id] || {};
@@ -1365,6 +1394,7 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
     `;
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+    wireVoteStatusBar?.({ roundKey: sdRoundKey, onReveal: triggerSdReveal, onRerender: helpers.render });
     document.getElementById("toggle-sd-live-guesses")?.addEventListener("change", (e) => {
       state.showLiveGuesses = Boolean(e.target.checked);
       helpers.saveGameState(state);
@@ -1396,12 +1426,7 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
         persistAndRender();
       });
     });
-    document.getElementById("btn-sd-reveal").addEventListener("click", () => {
-      stopPreviewAudio();
-      revealShowdownRound(state);
-      playRevealChord();
-      persistAndRender();
-    });
+    document.getElementById("btn-sd-reveal").addEventListener("click", triggerSdReveal);
     return;
   }
 
@@ -1560,6 +1585,10 @@ export function renderAudioTwistRound(state, runtime, helpers) {
     openScoreboardModal,
     persistAndRender,
     renderBlitzBarHtml,
+    renderVoteStatusBarHtml,
+    wireVoteStatusBar,
+    syncAutoRevealCountdown,
+    clearAutoRevealCountdown,
     saveGameState,
     showToast,
   } = helpers;
@@ -1592,7 +1621,24 @@ export function renderAudioTwistRound(state, runtime, helpers) {
   };
 
   if (state.roundSubPhase === "playing") {
-    const votedCount = Object.keys(state.currentVotes).length;
+    const votedCount = state.players.filter((p) => Boolean(state.currentVotes[p.id])).length;
+    const twRoundKey = `tw_${state.roundIndex}`;
+
+    const triggerTwistReveal = () => {
+      clearAutoRevealCountdown?.();
+      twistEngine.stop();
+      revealTwistRound(state);
+      playRevealChord();
+      persistAndRender();
+    };
+
+    const countdown = syncAutoRevealCountdown?.({
+      roundKey: twRoundKey,
+      votedCount,
+      totalCount: state.players.length,
+      onTrigger: triggerTwistReveal,
+    });
+
     const twistHint =
       round.twistType === "reverse"
         ? "Playing backwards! Name the song title (+2) & artist (+1) — both for 4 pts!"
@@ -1607,6 +1653,15 @@ export function renderAudioTwistRound(state, runtime, helpers) {
       </div>
 
       ${renderBlitzBarHtml(state.timerSeconds, state.roundStartedAt)}
+
+      <div id="round-vote-status-bar">
+        ${renderVoteStatusBarHtml({
+          voters: state.players,
+          revealLabel: isDouble ? "Reveal both" : "Reveal song",
+          canReveal: true,
+          countdown,
+        })}
+      </div>
 
       <section class="workspace-grid">
         <div class="surface-panel playback-deck">
@@ -1682,7 +1737,7 @@ export function renderAudioTwistRound(state, runtime, helpers) {
             </label>
           </div>
 
-          <div class="voter-rows">
+          <div class="voter-rows ${!state.showLiveGuesses ? "is-compact-grid" : ""}">
             ${state.players
               .map((voter) => {
                 const meta = state.currentVoteMeta[voter.id] || {};
@@ -1744,6 +1799,7 @@ export function renderAudioTwistRound(state, runtime, helpers) {
     `;
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+    wireVoteStatusBar?.({ roundKey: twRoundKey, onReveal: triggerTwistReveal, onRerender: helpers.render });
     document.getElementById("toggle-tw-live-guesses")?.addEventListener("change", (e) => {
       state.showLiveGuesses = Boolean(e.target.checked);
       saveGameState(state);
@@ -1803,12 +1859,7 @@ export function renderAudioTwistRound(state, runtime, helpers) {
       });
     });
 
-    document.getElementById("btn-twist-reveal").addEventListener("click", () => {
-      twistEngine.stop();
-      revealTwistRound(state);
-      playRevealChord();
-      persistAndRender();
-    });
+    document.getElementById("btn-twist-reveal").addEventListener("click", triggerTwistReveal);
     return;
   }
 

@@ -137,6 +137,7 @@ export function createInitialState() {
     hitsterYearMax: 2026,
     // Shared power-ups
     timerSeconds: 0, // 0 | 15 | 25 | 40
+    autoRevealSeconds: 0, // 0 (off) | 3 | 5 | 8 — optional auto-countdown when all players lock in
     doubleDownEnabled: true,
     // Players & rounds
     players: [],
