@@ -2711,6 +2711,17 @@ function renderDedicatedModeSetup() {
 
           <div style="margin-top: 16px;">
             ${
+              variant !== "music_bingo"
+                ? `<label class="switch-row">
+                    <span class="switch-copy">
+                      <span class="switch-title">Show live guesses on main screen</span>
+                      <span class="switch-desc">${isLiveLobby ? "Off by default so players only see who locked in, not what they guessed." : "In Pass & Play, keep on to enter votes on this screen, or turn off to hide them."}</span>
+                    </span>
+                    <input type="checkbox" class="switch-input" id="toggle-setup-live-guesses" ${state.showLiveGuesses ? "checked" : ""} />
+                  </label>`
+                : ""
+            }
+            ${
               variant !== "music_bingo" && !(variant === "mr_white" && state.mrWhiteStyle !== "theme_bring")
                 ? `<label class="switch-row">
                     <span class="switch-copy">
@@ -2882,6 +2893,7 @@ function renderDedicatedModeSetup() {
   dom.main.querySelectorAll('input[name="playMode"]').forEach((r) => {
     r.addEventListener("change", (e) => {
       state.mode = e.target.value;
+      state.showLiveGuesses = state.mode !== "room";
       persistAndRender();
     });
   });
@@ -2962,6 +2974,11 @@ function renderDedicatedModeSetup() {
   document.getElementById("mrw-song-b")?.addEventListener("input", (e) => {
     state.mrWhiteCustomSongB = e.target.value;
     saveGameState(state);
+  });
+
+  document.getElementById("toggle-setup-live-guesses")?.addEventListener("change", (e) => {
+    state.showLiveGuesses = Boolean(e.target.checked);
+    persistAndRender();
   });
 
   document.getElementById("toggle-doubledown")?.addEventListener("change", (e) => {
@@ -4715,7 +4732,6 @@ function renderMrWhiteRound() {
    ========================================================================== */
 
 function renderLiveGuessesToggleHtml() {
-  if (state.mode !== "room") return "";
   return `
     <label class="live-guesses-toggle" title="Toggle whether individual player guesses are shown on the host screen while voting">
       <span>Show guesses</span>
@@ -5067,12 +5083,12 @@ function renderVotingAreaHtml(
     ? state.players.filter((p) => eligibleTargetIds.includes(p.id))
     : state.players;
 
-  // Default in Live Lobby: hide what each player guessed so everyone looking at the main screen can't peek!
-  const hideGuesses = state.mode === "room" && !state.showLiveGuesses;
+  // Hide individual guesses whenever showLiveGuesses is off (default OFF in Live Lobby!)
+  const hideGuesses = !state.showLiveGuesses;
 
   if (hideGuesses) {
     return `
-      <p class="small-note" style="margin-bottom: 12px;">Guesses stay hidden on the main screen until reveal. Toggle <strong>Show guesses</strong> above if you want to view or override them.</p>
+      <p class="small-note" style="margin-bottom: 12px;">Guesses stay hidden on the main screen until reveal. Toggle <strong>Show guesses</strong> above if you want to view or enter them manually.</p>
       <div class="voter-rows">
         ${voters
           .map((voter) => {

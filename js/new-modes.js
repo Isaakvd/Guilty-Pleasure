@@ -1292,21 +1292,17 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
             <div>
               <h2>Votes (${votedCount} of ${state.players.length})</h2>
               <p class="small-note">${
-                state.mode === "room"
-                  ? state.showLiveGuesses
+                state.showLiveGuesses
+                  ? state.mode === "room"
                     ? "Live votes are visible. You can also adjust a vote here."
-                    : "Votes stay hidden until reveal. Toggle Show guesses to view them."
-                  : "Select each player's favorite pick (no self-votes)."
+                    : "Select each player's favorite pick (no self-votes)."
+                  : "Votes stay hidden until reveal. Toggle Show guesses to view or enter them."
               }</p>
             </div>
-            ${
-              state.mode === "room"
-                ? `<label class="live-guesses-toggle" title="Show or hide what each player voted for">
-                    <span>Show guesses</span>
-                    <input type="checkbox" class="switch-input switch-input-sm" id="toggle-sd-live-guesses" ${state.showLiveGuesses ? "checked" : ""} />
-                  </label>`
-                : ""
-            }
+            <label class="live-guesses-toggle" title="Show or hide what each player voted for">
+              <span>Show guesses</span>
+              <input type="checkbox" class="switch-input switch-input-sm" id="toggle-sd-live-guesses" ${state.showLiveGuesses ? "checked" : ""} />
+            </label>
           </div>
 
           <div class="voter-rows">
@@ -1317,7 +1313,7 @@ export function renderPromptShowdownRound(state, runtime, helpers) {
                 const locked = Boolean(picked);
                 const chipsLeft = state.doubleDownChips[voter.id] ?? 0;
 
-                if (state.mode === "room" && !state.showLiveGuesses) {
+                if (!state.showLiveGuesses) {
                   return `
                     <div class="voter-status-row ${locked ? "is-voted" : ""}">
                       <div class="player-identity">
@@ -1680,6 +1676,10 @@ export function renderAudioTwistRound(state, runtime, helpers) {
               <h2>${isDouble ? "Name BOTH songs!" : "Guess the song & artist"}</h2>
               <p class="small-note">${votedCount} of ${state.players.length} locked in</p>
             </div>
+            <label class="live-guesses-toggle" title="Show or hide what each player guessed">
+              <span>Show guesses</span>
+              <input type="checkbox" class="switch-input switch-input-sm" id="toggle-tw-live-guesses" ${state.showLiveGuesses ? "checked" : ""} />
+            </label>
           </div>
 
           <div class="voter-rows">
@@ -1688,6 +1688,18 @@ export function renderAudioTwistRound(state, runtime, helpers) {
                 const meta = state.currentVoteMeta[voter.id] || {};
                 const locked = Boolean(state.currentVotes[voter.id]);
                 const chipsLeft = state.doubleDownChips[voter.id] ?? 0;
+                if (!state.showLiveGuesses) {
+                  return `
+                    <div class="voter-status-row ${locked ? "is-voted" : ""}">
+                      <div class="player-identity">
+                        <span class="player-avatar" style="background-color: ${esc(voter.color)}">${esc(getInitials(voter.name))}</span>
+                        <span class="player-name">${esc(voter.name)}</span>
+                      </div>
+                      <span class="vote-status-pill ${locked ? "is-locked" : "is-waiting"}">
+                        ${locked ? "✓ Locked in" : "Typing..."}
+                      </span>
+                    </div>`;
+                }
                 return `
                 <div class="voter-row-stack ${locked ? "is-voted" : ""}">
                   <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
@@ -1707,17 +1719,15 @@ export function renderAudioTwistRound(state, runtime, helpers) {
                     </div>
                   </div>
                   ${
-                    state.mode !== "room"
-                      ? isDouble
-                        ? `<div class="voter-bonus-row">
-                            <input type="text" class="text-input" data-tw-guessa="${esc(voter.id)}" placeholder="Track 1 (title or artist)" value="${esc(meta.guessA || "")}" autocomplete="off" />
-                            <input type="text" class="text-input" data-tw-guessb="${esc(voter.id)}" placeholder="Track 2 (title or artist)" value="${esc(meta.guessB || "")}" autocomplete="off" />
-                          </div>`
-                        : `<div class="voter-bonus-row">
-                            <input type="text" class="text-input" data-tw-title="${esc(voter.id)}" placeholder="Song title (+2)" value="${esc(meta.titleGuess || "")}" autocomplete="off" />
-                            <input type="text" class="text-input" data-tw-artist="${esc(voter.id)}" placeholder="Artist (+1)" value="${esc(meta.artistGuess || "")}" autocomplete="off" />
-                          </div>`
-                      : ""
+                    isDouble
+                      ? `<div class="voter-bonus-row">
+                          <input type="text" class="text-input" data-tw-guessa="${esc(voter.id)}" placeholder="Track 1 (title or artist)" value="${esc(meta.guessA || "")}" autocomplete="off" />
+                          <input type="text" class="text-input" data-tw-guessb="${esc(voter.id)}" placeholder="Track 2 (title or artist)" value="${esc(meta.guessB || "")}" autocomplete="off" />
+                        </div>`
+                      : `<div class="voter-bonus-row">
+                          <input type="text" class="text-input" data-tw-title="${esc(voter.id)}" placeholder="Song title (+2)" value="${esc(meta.titleGuess || "")}" autocomplete="off" />
+                          <input type="text" class="text-input" data-tw-artist="${esc(voter.id)}" placeholder="Artist (+1)" value="${esc(meta.artistGuess || "")}" autocomplete="off" />
+                        </div>`
                   }
                 </div>`;
               })
@@ -1734,6 +1744,11 @@ export function renderAudioTwistRound(state, runtime, helpers) {
     `;
 
     document.getElementById("btn-open-standings")?.addEventListener("click", openScoreboardModal);
+    document.getElementById("toggle-tw-live-guesses")?.addEventListener("change", (e) => {
+      state.showLiveGuesses = Boolean(e.target.checked);
+      saveGameState(state);
+      helpers.render();
+    });
     document.getElementById("btn-twist-playpause")?.addEventListener("click", () => {
       const st = twistEngine.getStatus();
       if (!st.mode) {

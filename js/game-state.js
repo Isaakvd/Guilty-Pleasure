@@ -2173,6 +2173,7 @@ export function buildDemoForVariant(variant = "guilty_pot") {
   const s = createInitialState();
   s.gameVariant = variant;
   s.mode = "pass";
+  s.showLiveGuesses = true;
   s.doubleDownEnabled = true;
   s.timerSeconds = 25;
 
