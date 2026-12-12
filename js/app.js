@@ -1431,7 +1431,7 @@ function buildSanitizedPlayerView(playerId) {
       revealStage,
       slipDrawn: true,
       revealed,
-      isMySong: Boolean(slip?.playerId && slip.playerId === playerId),
+      isMySong: Boolean(revealVisible && slip?.playerId && slip.playerId === playerId),
       ownerId: slip?.playerId && (revealVisible || state.roundSubPhase === "mrwhite_listen") ? slip.playerId : null,
       ownerName: owner && (revealVisible || state.roundSubPhase === "mrwhite_listen") ? owner.name : null,
       releaseYear: revealVisible ? slip?.releaseYear || null : null,
@@ -6745,8 +6745,7 @@ function renderPhoneClient() {
 
         ${
           showWhoGrid
-            ? `${!isMrWhiteVote && round.isMySong ? `<div class="notice-banner is-success">This is your song. Tap anyone as a bluff!</div>` : ""}
-              ${isMrwRevote ? `<div class="notice-banner" style="margin-bottom: 12px;">Revote between tied players only.</div>` : ""}
+            ? `${isMrwRevote ? `<div class="notice-banner" style="margin-bottom: 12px;">Revote between tied players only.</div>` : ""}
               <div class="suspect-grid">
                 ${voteCandidates
                   .map(
@@ -6811,7 +6810,7 @@ function renderPhoneClient() {
         }
 
         ${
-          room.doubleDownEnabled && !isClassicMrwPhone && (!round.isMySong || isHitster)
+          room.doubleDownEnabled && !isClassicMrwPhone
             ? `<div style="margin-top: 14px;">
                 <button type="button" class="double-down-btn ${draft.doubleDown ? "is-armed" : ""}" id="btn-phone-doubledown" ${chipsLeft <= 0 ? "disabled" : ""}>
                   ${draft.doubleDown ? "Double Down ARMED (+bonus / -1)" : `Double Down (${chipsLeft} left)`}

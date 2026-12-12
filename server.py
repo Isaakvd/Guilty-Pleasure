@@ -619,6 +619,8 @@ def build_player_view(room, player_id):
     safe_round = None
     if current_round:
         revealed = bool(current_round.get("revealed"))
+        reveal_stage = current_round.get("revealStage", "standings")
+        reveal_visible = revealed and not (current_round.get("subPhase", "playing") == "reveal" and reveal_stage == "suspense")
         blind = bool(room.get("hideTitleUntilReveal")) or (game_variant == "hitster" and room.get("hitsterSource") != "players")
         last_elim_id = mr_white_data.get("lastEliminatedId")
         pending_guess_id = mr_white_data.get("pendingMrWhiteGuessId")
@@ -627,11 +629,11 @@ def build_player_view(room, player_id):
             "roundNumber": current_round.get("roundNumber"),
             "totalRounds": current_round.get("totalRounds"),
             "subPhase": current_round.get("subPhase", "playing"),
-            "revealStage": current_round.get("revealStage", "standings"),
+            "revealStage": reveal_stage,
             "listenIndex": current_round.get("listenIndex", 0),
             "slipDrawn": bool(current_round.get("slipDrawn", True)),
             "revealed": revealed,
-            "isMySong": current_round.get("ownerId") == player_id,
+            "isMySong": bool(reveal_visible and current_round.get("ownerId") == player_id),
             "ownerId": current_round.get("ownerId") if (revealed or current_round.get("showOwner")) else None,
             "ownerName": current_round.get("ownerName") if (revealed or current_round.get("showOwner")) else None,
             "releaseYear": current_round.get("releaseYear") if revealed else None,
