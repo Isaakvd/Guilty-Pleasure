@@ -6,6 +6,19 @@
  */
 
 const PEER_PREFIX = "songpot-kahoot-";
+const STORAGE_CLIENT_ID_KEY = "guilty_tracker_client_id_v1";
+
+export function getOrCreateClientId() {
+  try {
+    const existing = localStorage.getItem(STORAGE_CLIENT_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
+    const generated = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(STORAGE_CLIENT_ID_KEY, generated);
+    return generated;
+  } catch {
+    return `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
 
 const ICE_SERVERS = [
   { urls: "stun:stun.l.google.com:19302" },
@@ -253,7 +266,7 @@ export class KahootRoomHost {
 
   _attachHostPeerEvents(peer) {
     peer.on("connection", (conn) => {
-      this.connections.set(conn.peer, { conn, playerId: null });
+      this.connections.set(conn.peer, { conn, playerId: null, clientId: "" });
 
       conn.on("data", (msg) => {
         if (!msg || typeof msg !== "object") return;
@@ -318,20 +331,35 @@ export class KahootRoomHost {
   _handleIncomingMessage(conn, msg) {
     let entry = this.connections.get(conn.peer);
     if (!entry) {
-      entry = { conn, playerId: null };
+      entry = { conn, playerId: null, clientId: "" };
       this.connections.set(conn.peer, entry);
     }
 
     if (msg.type === "join") {
-      const player = this.onPlayerJoin?.({
+      const clientId = String(msg.clientId || "").trim().slice(0, 64);
+      const joinResult = this.onPlayerJoin?.({
         name: msg.name,
         color: msg.color,
         playerId: msg.playerId || "",
+        clientId,
       });
-      if (!player) {
+      if (!joinResult) {
         this._safeSend(conn, { type: "error", message: "Enter a valid player name." });
         return;
       }
+      if (joinResult.banned) {
+        this._safeSend(conn, {
+          type: "kicked",
+          banned: true,
+          message: joinResult.message || "You are banned from this game by the host.",
+        });
+        this.connections.delete(conn.peer);
+        window.setTimeout(() => {
+          try { conn.close(); } catch {}
+        }, 160);
+        return;
+      }
+      const player = joinResult.player || joinResult;
       // Clean up any stale previous socket for the same playerId
       for (const [peerKey, other] of this.connections.entries()) {
         if (peerKey !== conn.peer && other.playerId === player.id) {
@@ -340,6 +368,7 @@ export class KahootRoomHost {
         }
       }
       entry.playerId = player.id;
+      entry.clientId = clientId || entry.clientId || "";
       const roomView = this.buildPlayerView(player.id);
       this._safeSend(conn, { type: "joined", player, room: roomView });
       this._scheduleBroadcast();
@@ -473,6 +502,7 @@ export class KahootRoomHost {
           songsPerPlayer: initialState.songsPerPlayer || 2,
           hideTitleUntilReveal: Boolean(initialState.hideTitleUntilReveal),
           players: initialState.players || [],
+          bannedPlayers: initialState.bannedPlayers || [],
         }),
       });
       if (!resp.ok) return null;
@@ -506,11 +536,11 @@ export class KahootRoomHost {
     }
   }
 
-  async kickPlayer(playerId, message = "You were removed from this game by the host.") {
+  async kickPlayer(playerId, message = "You were removed from this game by the host. You can rejoin with the Game PIN.") {
     if (!playerId) return;
     for (const [peerKey, entry] of this.connections.entries()) {
       if (entry.playerId === playerId) {
-        this._safeSend(entry.conn, { type: "kicked", message });
+        this._safeSend(entry.conn, { type: "kicked", banned: false, message });
         this.connections.delete(peerKey);
         window.setTimeout(() => {
           try { entry.conn.close(); } catch {}
@@ -527,6 +557,57 @@ export class KahootRoomHost {
       } catch {
         // Optional local mirror
       }
+    }
+  }
+
+  async banPlayer(banEntry, message = "You were banned from this game by the host.") {
+    const playerId = banEntry?.playerId || "";
+    const clientId = banEntry?.clientId || "";
+    if (!playerId && !clientId && !banEntry?.name) return;
+
+    for (const [peerKey, entry] of this.connections.entries()) {
+      if ((playerId && entry.playerId === playerId) || (clientId && entry.clientId === clientId)) {
+        this._safeSend(entry.conn, { type: "kicked", banned: true, message });
+        this.connections.delete(peerKey);
+        window.setTimeout(() => {
+          try { entry.conn.close(); } catch {}
+        }, 160);
+      }
+    }
+    if (this.pin) {
+      try {
+        await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/ban`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: banEntry?.id || "",
+            playerId,
+            clientId,
+            name: banEntry?.name || "",
+            color: banEntry?.color || "",
+          }),
+        });
+      } catch {
+        // Optional local mirror
+      }
+    }
+  }
+
+  async unbanPlayer(banEntry) {
+    if (!banEntry || !this.pin) return;
+    try {
+      await fetch(`./api/rooms/${encodeURIComponent(this.pin)}/unban`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: banEntry.id || "",
+          playerId: banEntry.playerId || "",
+          clientId: banEntry.clientId || "",
+          name: banEntry.name || "",
+        }),
+      });
+    } catch {
+      // Optional local mirror
     }
   }
 
@@ -578,6 +659,7 @@ export class KahootRoomPlayer {
     this.conn = null;
     this.transport = "idle"; // peerjs | local
     this.playerId = "";
+    this.clientId = getOrCreateClientId();
     this.playerName = "";
     this.playerColor = "";
     this.localPollTimer = null;
@@ -613,12 +695,13 @@ export class KahootRoomPlayer {
     if (isLikelyLocalHost()) {
       try {
         this.onProgress?.("Connecting to local lobby...");
-        const localRes = await this._joinViaLocal(pin, { name, color, timeoutMs: 2000 });
+        const localRes = await this._joinViaLocal(pin, { name, color, existingPlayerId, timeoutMs: 2000 });
         this.transport = "local";
         this.playerId = localRes.player.id;
         this._startLocalPolling();
         return localRes;
-      } catch {
+      } catch (localErr) {
+        if (localErr?.noRetry) throw localErr;
         // Fall through to PeerJS if room isn't on local server
       }
     }
@@ -643,25 +726,26 @@ export class KahootRoomPlayer {
           return result;
         } catch (peerErr) {
           lastPeerErr = peerErr;
-          // Don't retry explicit validation errors from the host
-          if (peerErr?.noRetry) break;
+          // Don't retry explicit validation or ban rejections from the host
+          if (peerErr?.noRetry) throw peerErr;
         }
       }
 
       // Fall through to local server.py check before failing
       try {
-        const localRes = await this._joinViaLocal(pin, { name, color, timeoutMs: 2500 });
+        const localRes = await this._joinViaLocal(pin, { name, color, existingPlayerId, timeoutMs: 2500 });
         this.transport = "local";
         this.playerId = localRes.player.id;
         this._startLocalPolling();
         return localRes;
-      } catch {
+      } catch (localErr) {
+        if (localErr?.noRetry) throw localErr;
         throw lastPeerErr;
       }
     }
 
     // 3) Fallback: local server.py
-    const localRes = await this._joinViaLocal(pin, { name, color, timeoutMs: 4000 });
+    const localRes = await this._joinViaLocal(pin, { name, color, existingPlayerId, timeoutMs: 4000 });
     this.transport = "local";
     this.playerId = localRes.player.id;
     this._startLocalPolling();
@@ -795,7 +879,7 @@ export class KahootRoomPlayer {
           failAttempt("Could not reach the lobby server. Check your internet connection and try again.");
         } else if (stage === "connecting") {
           failAttempt(
-            `Found room ${formatPinDisplay(pin)}, but this network blocked direct connection. Try switching between Wi-Fi and mobile data, or tap Enter again.`
+            `Found room ${formatPinDisplay(pin)}, but couldn't establish a direct peer connection on this Wi-Fi/network. Try switching between Wi-Fi and mobile data, or tap Enter again.`
           );
         } else {
           failAttempt(`Room ${formatPinDisplay(pin)} took too long to respond. Tap Enter to try again.`);
@@ -829,7 +913,7 @@ export class KahootRoomPlayer {
         const sendJoinPayload = () => {
           if (!conn.open || settled) return;
           try {
-            conn.send({ type: "join", name, color, playerId: existingPlayerId });
+            conn.send({ type: "join", name, color, playerId: existingPlayerId, clientId: this.clientId });
           } catch {
             // Ignore transient send failure
           }
@@ -864,12 +948,17 @@ export class KahootRoomPlayer {
           if (msg.type === "kicked") {
             this._kicked = true;
             this._stopHeartbeat();
-            const kickMsg = msg.message || "You were removed from this game by the host.";
+            const isBanned = Boolean(msg.banned);
+            const kickMsg =
+              msg.message ||
+              (isBanned
+                ? "You were banned from this game by the host."
+                : "You were removed from this game by the host. You can rejoin with the Game PIN.");
             if (!settled) {
               failAttempt(kickMsg, { noRetry: true });
             } else {
               this.close();
-              this.onKicked?.(kickMsg);
+              this.onKicked?.(kickMsg, { banned: isBanned });
             }
             return;
           }
@@ -971,14 +1060,14 @@ export class KahootRoomPlayer {
     throw new Error("Connection paused — tap Reconnect to sync with the host.");
   }
 
-  async _joinViaLocal(pin, { name, color, timeoutMs = 4000 }) {
+  async _joinViaLocal(pin, { name, color, existingPlayerId = "", timeoutMs = 4000 }) {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       const resp = await fetch(`./api/rooms/${encodeURIComponent(pin)}/join`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, color }),
+        body: JSON.stringify({ name, color, playerId: existingPlayerId, clientId: this.clientId }),
         ...(controller ? { signal: controller.signal } : {}),
       });
       const contentType = resp.headers.get("content-type") || "";
@@ -986,7 +1075,13 @@ export class KahootRoomPlayer {
         throw new Error("Local room server not available.");
       }
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(data.error || `Room ${formatPinDisplay(pin)} not found.`);
+      if (!resp.ok) {
+        const err = new Error(data.error || `Room ${formatPinDisplay(pin)} not found.`);
+        if (resp.status === 403 || data.banned || resp.status === 400) {
+          err.noRetry = true;
+        }
+        throw err;
+      }
       return data;
     } finally {
       if (timer) window.clearTimeout(timer);
@@ -999,14 +1094,20 @@ export class KahootRoomPlayer {
       if (!this.pin || !this.playerId) return;
       try {
         const resp = await fetch(
-          `./api/rooms/${encodeURIComponent(this.pin)}?role=player&playerId=${encodeURIComponent(this.playerId)}`
+          `./api/rooms/${encodeURIComponent(this.pin)}?role=player&playerId=${encodeURIComponent(this.playerId)}&clientId=${encodeURIComponent(this.clientId)}`
         );
         if (resp.status === 403) {
           const errData = await resp.json().catch(() => ({}));
-          if (errData.kicked) {
+          if (errData.kicked || errData.banned) {
             this._kicked = true;
             this.close();
-            this.onKicked?.(errData.error || "You were removed from this game by the host.");
+            this.onKicked?.(
+              errData.error ||
+                (errData.banned
+                  ? "You were banned from this game by the host."
+                  : "You were removed from this game by the host. You can rejoin with the Game PIN."),
+              { banned: Boolean(errData.banned) }
+            );
             return;
           }
         }

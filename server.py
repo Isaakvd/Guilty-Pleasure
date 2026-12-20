@@ -66,6 +66,22 @@ def generate_room_code():
     return "".join(random.choice(chars) for _ in range(6))
 
 
+def find_matching_ban(room, player_id="", client_id="", name=""):
+    clean_pid = str(player_id or "").strip()
+    clean_cid = str(client_id or "").strip()
+    clean_name = str(name or "").strip().lower()
+    for entry in room.get("bannedPlayers") or []:
+        if not isinstance(entry, dict):
+            continue
+        if clean_cid and entry.get("clientId") and entry.get("clientId") == clean_cid:
+            return entry
+        if clean_pid and entry.get("playerId") and entry.get("playerId") == clean_pid:
+            return entry
+        if clean_name and entry.get("name") and str(entry.get("name")).strip().lower() == clean_name:
+            return entry
+    return None
+
+
 def fetch_json_url(url, timeout=6):
     req = urllib.request.Request(
         url,
@@ -332,6 +348,7 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                 code = parts[2].upper()
                 role = (qs.get("role") or ["host"])[0]
                 player_id = (qs.get("playerId") or [""])[0]
+                client_id = (qs.get("clientId") or [""])[0]
                 with ROOMS_LOCK:
                     cleanup_old_rooms()
                     room = ROOMS.get(code)
@@ -339,8 +356,11 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                         self.send_json(404, {"error": "Room not found"})
                         return
                     if role == "player":
+                        if find_matching_ban(room, player_id=player_id, client_id=client_id):
+                            self.send_json(403, {"kicked": True, "banned": True, "error": "You were banned from this game by the host."})
+                            return
                         if player_id and player_id in (room.get("kickedIds") or []):
-                            self.send_json(403, {"kicked": True, "error": "You were removed from this game by the host."})
+                            self.send_json(403, {"kicked": True, "banned": False, "error": "You were removed from this game by the host. You can rejoin with the Game PIN."})
                             return
                         # Redact secret song owners from other players before reveal
                         safe_room = build_player_view(room, player_id)
@@ -376,6 +396,7 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                     "hideTitleUntilReveal": bool(body.get("hideTitleUntilReveal", False)),
                     "players": body.get("players", []),
                     "kickedIds": [],
+                    "bannedPlayers": body.get("bannedPlayers", []),
                     "submissions": [],   # [{id, playerId, title, artist, ...}]
                     "currentRound": None,
                     "votes": {},         # {voterId: guessedPlayerId}
@@ -407,14 +428,21 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                 if action == "join":
                     name = str(body.get("name", "")).strip()[:28]
                     color = str(body.get("color", "#1ED760"))
+                    client_id = str(body.get("clientId", "")).strip()[:64]
+                    req_player_id = str(body.get("playerId", "")).strip()[:64]
                     if not name:
                         self.send_json(400, {"error": "Player name is required"})
+                        return
+                    if find_matching_ban(room, player_id=req_player_id, client_id=client_id, name=name):
+                        self.send_json(403, {"banned": True, "error": "You are banned from this game by the host."})
                         return
                     existing = next(
                         (p for p in room["players"] if p["name"].lower() == name.lower()),
                         None,
                     )
                     if existing:
+                        if client_id:
+                            existing["clientId"] = client_id
                         player = existing
                     else:
                         pid = "p_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
@@ -422,11 +450,13 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                             "id": pid,
                             "name": name,
                             "color": color,
+                            "clientId": client_id,
                             "joinedViaPhone": True,
                         }
                         room["players"].append(player)
                         room["scores"].setdefault(pid, 0)
-                    self.send_json(200, {"player": player, "room": build_player_view(room, player["id"])})
+                    safe_player = {k: v for k, v in player.items() if k != "clientId"}
+                    self.send_json(200, {"player": safe_player, "room": build_player_view(room, player["id"])})
                     return
 
                 if action == "submit":
@@ -525,16 +555,98 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                     self.send_json(200, {"ok": True, "room": room})
                     return
 
+                if action == "ban":
+                    player_id = str(body.get("playerId", "")).strip()[:64]
+                    existing_p = next((p for p in room.get("players", []) if p.get("id") == player_id), None)
+                    client_id = str(body.get("clientId") or (existing_p or {}).get("clientId") or "").strip()[:64]
+                    name = str(body.get("name") or (existing_p or {}).get("name") or "").strip()[:28]
+                    color = str(body.get("color") or (existing_p or {}).get("color") or "#1ED760")
+                    ban_id = str(body.get("id") or ("ban_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=8))))[:64]
+                    if not player_id and not client_id and not name:
+                        self.send_json(400, {"error": "Player identifier is required"})
+                        return
+                    if player_id:
+                        kicked = room.setdefault("kickedIds", [])
+                        if player_id not in kicked:
+                            kicked.append(player_id)
+                        room["players"] = [p for p in room.get("players", []) if p.get("id") != player_id]
+                        room["submissions"] = [s for s in room.get("submissions", []) if s.get("playerId") != player_id]
+                        room.get("votes", {}).pop(player_id, None)
+                        room.get("scores", {}).pop(player_id, None)
+                    banned_list = room.setdefault("bannedPlayers", [])
+                    match = find_matching_ban(room, player_id=player_id, client_id=client_id, name=name)
+                    if match:
+                        if player_id:
+                            match["playerId"] = player_id
+                        if client_id:
+                            match["clientId"] = client_id
+                        if name:
+                            match["name"] = name
+                        match["color"] = color
+                        match["bannedAt"] = int(time.time() * 1000)
+                    else:
+                        banned_list.append({
+                            "id": ban_id,
+                            "playerId": player_id,
+                            "clientId": client_id,
+                            "name": name,
+                            "color": color,
+                            "bannedAt": int(time.time() * 1000),
+                        })
+                    self.send_json(200, {"ok": True, "room": room})
+                    return
+
+                if action == "unban":
+                    ban_id = str(body.get("id", "")).strip()
+                    player_id = str(body.get("playerId", "")).strip()
+                    client_id = str(body.get("clientId", "")).strip()
+                    name = str(body.get("name", "")).strip().lower()
+                    kept = []
+                    unbanned_pids = set()
+                    for entry in room.get("bannedPlayers") or []:
+                        if not isinstance(entry, dict):
+                            continue
+                        is_match = (
+                            (ban_id and entry.get("id") == ban_id)
+                            or (player_id and entry.get("playerId") == player_id)
+                            or (client_id and entry.get("clientId") == client_id)
+                            or (name and str(entry.get("name") or "").strip().lower() == name)
+                        )
+                        if is_match:
+                            if entry.get("playerId"):
+                                unbanned_pids.add(entry.get("playerId"))
+                        else:
+                            kept.append(entry)
+                    room["bannedPlayers"] = kept
+                    if player_id:
+                        unbanned_pids.add(player_id)
+                    if unbanned_pids:
+                        room["kickedIds"] = [kid for kid in (room.get("kickedIds") or []) if kid not in unbanned_pids]
+                    self.send_json(200, {"ok": True, "room": room})
+                    return
+
                 if action == "sync":
                     # Host pushes authoritative game phase/round/players/scores/mode
+                    if "bannedPlayers" in body and isinstance(body["bannedPlayers"], list):
+                        room["bannedPlayers"] = body["bannedPlayers"]
                     kicked_set = set(room.get("kickedIds") or [])
                     if "players" in body and isinstance(body["players"], list):
-                        incoming_players = [p for p in body["players"] if p.get("id") not in kicked_set]
+                        incoming_players = [
+                            p for p in body["players"]
+                            if p.get("id") not in kicked_set
+                            and not find_matching_ban(room, player_id=p.get("id", ""), client_id=p.get("clientId", ""), name=p.get("name", ""))
+                        ]
                         incoming_ids = {p.get("id") for p in incoming_players}
                         # Preserve any phone player who JUST joined via local HTTP before host polled them
                         for existing_p in room.get("players", []):
                             epid = existing_p.get("id")
-                            if epid and epid not in incoming_ids and epid not in kicked_set and existing_p.get("joinedViaPhone"):
+                            if (
+                                epid
+                                and epid not in incoming_ids
+                                and epid not in kicked_set
+                                and existing_p.get("joinedViaPhone")
+                                and not find_matching_ban(room, player_id=epid, client_id=existing_p.get("clientId", ""), name=existing_p.get("name", ""))
+                            ):
                                 incoming_players.append(existing_p)
                                 incoming_ids.add(epid)
                         room["players"] = incoming_players
@@ -708,7 +820,7 @@ def build_player_view(room, player_id):
         "roundStartedAt": room.get("roundStartedAt"),
         "songsPerPlayer": room.get("songsPerPlayer", 2),
         "hideTitleUntilReveal": room.get("hideTitleUntilReveal", False),
-        "players": room.get("players", []),
+        "players": [{k: v for k, v in p.items() if k != "clientId"} for p in room.get("players", [])],
         "submissionCounts": counts,
         "mySlips": my_slips,
         "myTimeline": timelines.get(player_id) or [{"id": f"anchor_{int(room.get('hitsterAnchorYear', 2000) or 2000)}", "title": f"{int(room.get('hitsterAnchorYear', 2000) or 2000)} Anchor", "artist": "Starter card", "year": int(room.get("hitsterAnchorYear", 2000) or 2000), "isAnchor": True}],

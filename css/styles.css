@@ -377,12 +377,37 @@ p:last-child {
   cursor: not-allowed;
 }
 
-.btn-danger-link {
+.player-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.btn-subtle-link {
   background: none;
   border: none;
   padding: 4px 8px;
   color: var(--text-muted);
   font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.btn-subtle-link:hover {
+  color: var(--text);
+  background-color: var(--surface-2);
+}
+
+.btn-danger-link {
+  background: none;
+  border: none;
+  padding: 4px 8px;
+  color: var(--coral);
+  font-size: var(--text-sm);
+  font-weight: 600;
   cursor: pointer;
   border-radius: var(--radius-sm);
   transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
@@ -391,6 +416,28 @@ p:last-child {
 .btn-danger-link:hover {
   color: var(--coral);
   background-color: var(--coral-soft);
+}
+
+.btn-unban-link {
+  background: none;
+  border: 1px solid rgba(30, 215, 96, 0.35);
+  padding: 4px 10px;
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.btn-unban-link:hover {
+  background-color: rgba(30, 215, 96, 0.14);
+  border-color: var(--accent);
+}
+
+.leaderboard-row.is-banned-row {
+  border-style: dashed;
+  border-color: rgba(255, 107, 74, 0.35);
 }
 
 .btn-block {

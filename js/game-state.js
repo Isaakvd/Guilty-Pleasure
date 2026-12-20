@@ -141,6 +141,7 @@ export function createInitialState() {
     doubleDownEnabled: true,
     // Players & rounds
     players: [],
+    bannedPlayers: [], // [{ id, playerId, clientId, name, color, bannedAt }]
     slips: [],
     potOrder: [],
     collectPlayerIndex: 0,
@@ -282,6 +283,7 @@ export function loadSavedGameState() {
     const merged = {
       ...base,
       ...parsed,
+      bannedPlayers: Array.isArray(parsed.bannedPlayers) ? parsed.bannedPlayers : [],
       mrWhite: { ...base.mrWhite, ...(parsed.mrWhite || {}) },
       showdown: { ...base.showdown, ...(parsed.showdown || {}) },
       twist: { ...base.twist, ...(parsed.twist || {}) },
@@ -374,6 +376,64 @@ export function removePlayer(state, playerId) {
   if (state.showdown && state.roundSubPhase === "showdown_submit" && Array.isArray(state.showdown.entries)) {
     state.showdown.entries = state.showdown.entries.filter((e) => e.playerId !== playerId);
   }
+}
+
+export function isPlayerBanned(state, { playerId = "", clientId = "", name = "" } = {}) {
+  const list = Array.isArray(state.bannedPlayers) ? state.bannedPlayers : [];
+  const cleanClient = String(clientId || "").trim();
+  const cleanPlayer = String(playerId || "").trim();
+  const cleanName = String(name || "").trim().toLowerCase();
+
+  return (
+    list.find((b) => {
+      if (cleanClient && b.clientId && b.clientId === cleanClient) return true;
+      if (cleanPlayer && b.playerId && b.playerId === cleanPlayer) return true;
+      if (cleanName && b.name && b.name.toLowerCase() === cleanName) return true;
+      return false;
+    }) || null
+  );
+}
+
+export function banPlayer(state, playerId) {
+  const target = getPlayerById(state, playerId);
+  if (!target) return null;
+  if (!Array.isArray(state.bannedPlayers)) state.bannedPlayers = [];
+
+  const existing = isPlayerBanned(state, {
+    playerId: target.id,
+    clientId: target.clientId || "",
+    name: target.name,
+  });
+
+  const entry = existing || {
+    id: uid("ban"),
+    playerId: target.id,
+    clientId: String(target.clientId || "").trim(),
+    name: target.name,
+    color: target.color || PLAYER_COLORS[0],
+    bannedAt: Date.now(),
+  };
+
+  if (existing) {
+    existing.playerId = target.id;
+    if (target.clientId) existing.clientId = String(target.clientId).trim();
+    existing.name = target.name;
+    existing.color = target.color || existing.color;
+    existing.bannedAt = Date.now();
+  } else {
+    state.bannedPlayers.push(entry);
+  }
+
+  removePlayer(state, playerId);
+  return entry;
+}
+
+export function unbanPlayer(state, banId) {
+  if (!Array.isArray(state.bannedPlayers)) return null;
+  const idx = state.bannedPlayers.findIndex((b) => b.id === banId || b.playerId === banId);
+  if (idx === -1) return null;
+  const [removed] = state.bannedPlayers.splice(idx, 1);
+  return removed || null;
 }
 
 export function getPlayerById(state, playerId) {

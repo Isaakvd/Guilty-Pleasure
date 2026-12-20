@@ -7,6 +7,7 @@ import {
   advanceMrWhiteListen,
   advanceToNextRound,
   assignMrWhiteRoles,
+  banPlayer,
   beginRoundLoop,
   buildDemoForVariant,
   castVote,
@@ -47,6 +48,7 @@ import {
   hasPlayerCompletedBingoPattern,
   isClassicMrWhite,
   isHitsterOnlyRound,
+  isPlayerBanned,
   loadSavedGameState,
   markSlipAddedToPlaylist,
   needsSongSubmission,
@@ -73,6 +75,7 @@ import {
   tallyMrWhiteEliminationVote,
   toggleBingoMark,
   uid,
+  unbanPlayer,
 } from "./game-state.js";
 import {
   addSlipToSpotifyPlaylist,
@@ -1528,24 +1531,102 @@ async function handleCreatePlaylist() {
    Scoreboard Modal
    ========================================================================== */
 
-function kickPlayerFromSession(playerId) {
+function removePlayerFromSession(playerId) {
   const target = getPlayerById(state, playerId);
   if (!target) return;
   const confirmMsg =
     state.phase === "collect" || state.phase === "lobby"
-      ? `Remove "${target.name}" from this lobby? Their songs will also be removed.`
-      : `Remove "${target.name}" from the game? They will be disconnected and their unplayed songs removed.`;
+      ? `Remove "${target.name}" from this lobby? Their songs will be removed, and they can rejoin anytime.`
+      : `Remove "${target.name}" from the game? They will be disconnected and their unplayed songs removed, but they can rejoin anytime.`;
   if (!window.confirm(confirmMsg)) return;
 
   removePlayer(state, playerId);
   if (state.mode === "room" && runtime.roomHost) {
-    runtime.roomHost.kickPlayer(playerId, "You were removed from this game by the host.").catch(() => {});
+    runtime.roomHost
+      .kickPlayer(playerId, "You were removed from this game by the host. You can rejoin with the Game PIN.")
+      .catch(() => {});
   }
   persistAndRender();
   if (!dom.scoreboardModal.classList.contains("hidden")) {
     openScoreboardModal();
   }
-  showToast(`Removed ${target.name} from the session.`);
+  showToast(`Removed ${target.name} (they can rejoin anytime).`);
+}
+
+function banPlayerFromSession(playerId) {
+  const target = getPlayerById(state, playerId);
+  if (!target) return;
+  const confirmMsg = `Ban "${target.name}" from this game? They will be disconnected and blocked from rejoining until you unban them.`;
+  if (!window.confirm(confirmMsg)) return;
+
+  const entry = banPlayer(state, playerId);
+  if (!entry) return;
+  if (state.mode === "room" && runtime.roomHost) {
+    runtime.roomHost
+      .banPlayer(entry, "You were banned from this game by the host.")
+      .catch(() => {});
+  }
+  persistAndRender();
+  if (!dom.scoreboardModal.classList.contains("hidden")) {
+    openScoreboardModal();
+  }
+  showToast(`Banned ${entry.name} from this session.`, "error");
+}
+
+function unbanPlayerFromSession(banId) {
+  const entry = unbanPlayer(state, banId);
+  if (!entry) return;
+  if (state.mode === "room" && runtime.roomHost) {
+    runtime.roomHost.unbanPlayer(entry).catch(() => {});
+  }
+  persistAndRender();
+  if (!dom.scoreboardModal.classList.contains("hidden")) {
+    openScoreboardModal();
+  }
+  showToast(`Unbanned ${entry.name}. They can rejoin with the Game PIN.`, "success");
+}
+
+function renderBannedPlayersHtml() {
+  const banned = Array.isArray(state.bannedPlayers) ? state.bannedPlayers : [];
+  if (state.mode !== "room" || banned.length === 0) return "";
+  return `
+    <div class="section-block banned-section">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+        <h3 style="margin: 0;">Banned players (${banned.length})</h3>
+        <span class="small-note">Blocked from rejoining this room</span>
+      </div>
+      <ul class="leaderboard-list" style="margin-top: 10px;">
+        ${banned
+          .map(
+            (b) => `
+          <li class="leaderboard-row is-banned-row">
+            <div class="player-identity">
+              <span class="player-avatar" style="background-color: ${esc(b.color || "#666")}; opacity: 0.7;">${esc(getInitials(b.name))}</span>
+              <div>
+                <div class="player-name">${esc(b.name)}</div>
+                <div class="small-note">Banned</div>
+              </div>
+            </div>
+            <button type="button" class="btn-unban-link" data-unban-player="${esc(b.id)}" title="Unban ${esc(b.name)} so they can rejoin">Unban</button>
+          </li>`
+          )
+          .join("")}
+      </ul>
+    </div>
+  `;
+}
+
+function wirePlayerModerationListeners(container) {
+  if (!container) return;
+  container.querySelectorAll("[data-kick-player]").forEach((btn) => {
+    btn.addEventListener("click", () => removePlayerFromSession(btn.dataset.kickPlayer));
+  });
+  container.querySelectorAll("[data-ban-player]").forEach((btn) => {
+    btn.addEventListener("click", () => banPlayerFromSession(btn.dataset.banPlayer));
+  });
+  container.querySelectorAll("[data-unban-player]").forEach((btn) => {
+    btn.addEventListener("click", () => unbanPlayerFromSession(btn.dataset.unbanPlayer));
+  });
 }
 
 function openScoreboardModal() {
@@ -1577,18 +1658,22 @@ function openScoreboardModal() {
                 </div>
               </div>
             </div>
-            <div style="display: flex; align-items: center; gap: 10px;">
+            <div class="player-row-actions">
               <span class="leaderboard-score">${p.score}</span>
-              <button type="button" class="btn-danger-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} from session">Remove</button>
+              <button type="button" class="btn-subtle-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} (they can rejoin)">Remove</button>
+              ${
+                state.mode === "room"
+                  ? `<button type="button" class="btn-danger-link" data-ban-player="${esc(p.id)}" title="Ban ${esc(p.name)} (blocks rejoining)">Ban</button>`
+                  : ""
+              }
             </div>
           </li>`
         )
         .join("")}
     </ul>
+    ${renderBannedPlayersHtml()}
   `;
-  dom.scoreboardModalBody.querySelectorAll("[data-kick-player]").forEach((btn) => {
-    btn.addEventListener("click", () => kickPlayerFromSession(btn.dataset.kickPlayer));
-  });
+  wirePlayerModerationListeners(dom.scoreboardModalBody);
   dom.scoreboardModal.classList.remove("hidden");
 }
 
@@ -1804,7 +1889,7 @@ function buildSanitizedPlayerView(playerId) {
     roundStartedAt: state.roundStartedAt,
     songsPerPlayer: getRequiredSlipsPerPlayer(state),
     hideTitleUntilReveal: state.hideTitleUntilReveal,
-    players: state.players,
+    players: state.players.map(({ clientId, ...rest }) => rest),
     submissionCounts: counts,
     mySlips,
     myTimeline: state.timelines[playerId] || createStarterTimeline(state.hitsterAnchorYear || 2000),
@@ -1832,9 +1917,17 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
 
   const host = new KahootRoomHost({
     buildPlayerView: (playerId) => buildSanitizedPlayerView(playerId),
-    onPlayerJoin: ({ name, color, playerId }) => {
+    onPlayerJoin: ({ name, color, playerId, clientId }) => {
       const cleanName = String(name || "").trim().slice(0, 28);
       if (!cleanName) return null;
+
+      const cleanClientId = String(clientId || "").trim().slice(0, 64);
+      if (isPlayerBanned(state, { playerId, clientId: cleanClientId, name: cleanName })) {
+        return {
+          banned: true,
+          message: "You are banned from this game by the host.",
+        };
+      }
 
       let existing =
         (playerId && state.players.find((p) => p.id === playerId)) ||
@@ -1845,6 +1938,7 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
           id: uid("p"),
           name: cleanName,
           color: color || PLAYER_COLORS[state.players.length % PLAYER_COLORS.length],
+          clientId: cleanClientId,
         };
         state.players.push(existing);
         ensurePlayerExtras(state, existing.id);
@@ -1853,13 +1947,16 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
         }
         playSlipDrop();
         showToast(`${cleanName} joined the Live Lobby!`, "success");
+      } else if (cleanClientId) {
+        existing.clientId = cleanClientId;
       }
       if (state.gameVariant === "mr_white" && state.mrWhiteStyle === "theme_bring" && state.phase === "collect" && state.players.length >= 3 && !state.mrWhite.mrWhiteId) {
         assignMrWhiteRoles(state);
       }
       saveGameState(state);
       render();
-      return existing;
+      const { clientId: _hiddenClientId, ...safePlayer } = existing;
+      return { player: safePlayer };
     },
     onPlayerSubmit: (playerId, slips, playerName = "") => {
       const canSubmit =
@@ -2076,6 +2173,7 @@ async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = fa
     songsPerPlayer: getRequiredSlipsPerPlayer(state),
     hideTitleUntilReveal: state.hideTitleUntilReveal,
     players: state.players,
+    bannedPlayers: state.bannedPlayers || [],
     scores: state.scores,
     doubleDownChips: state.doubleDownChips,
     timelines: state.timelines,
@@ -2168,14 +2266,21 @@ function startLocalHostMirrorPolling() {
     let changed = false;
 
     for (const rp of room.players || []) {
-      if (!state.players.some((p) => p.id === rp.id)) {
+      if (isPlayerBanned(state, { playerId: rp.id, clientId: rp.clientId || "", name: rp.name })) {
+        continue;
+      }
+      const existing = state.players.find((p) => p.id === rp.id);
+      if (!existing) {
         state.players.push({
           id: rp.id,
           name: rp.name,
           color: rp.color || PLAYER_COLORS[state.players.length % PLAYER_COLORS.length],
+          clientId: rp.clientId || "",
         });
         ensurePlayerExtras(state, rp.id);
         changed = true;
+      } else if (rp.clientId && !existing.clientId) {
+        existing.clientId = rp.clientId;
       }
     }
 
@@ -3938,9 +4043,10 @@ function renderCollectRoomHost() {
                           <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
                           <span class="player-name">${esc(p.name)}</span>
                         </div>
-                        <div style="display: flex; align-items: center; gap: 10px;">
+                        <div class="player-row-actions">
                           ${rightText}
-                          <button type="button" class="btn-danger-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} from lobby">Remove</button>
+                          <button type="button" class="btn-subtle-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} (they can rejoin)">Remove</button>
+                          <button type="button" class="btn-danger-link" data-ban-player="${esc(p.id)}" title="Ban ${esc(p.name)} (blocks rejoining)">Ban</button>
                         </div>
                       </li>`;
                     })
@@ -3949,6 +4055,8 @@ function renderCollectRoomHost() {
               : `<p class="small-note" style="margin-top: 8px;">Waiting for players to enter Game PIN ${esc(pinFormatted)}...</p>`
           }
         </div>
+
+        ${renderBannedPlayersHtml()}
 
         ${
           isClassicMrWhite(state)
@@ -3991,9 +4099,7 @@ function renderCollectRoomHost() {
     wireMrWhiteRoleConfigListeners();
   }
 
-  dom.main.querySelectorAll("[data-kick-player]").forEach((btn) => {
-    btn.addEventListener("click", () => kickPlayerFromSession(btn.dataset.kickPlayer));
-  });
+  wirePlayerModerationListeners(dom.main);
 
   document.getElementById("btn-retry-lobby-signal")?.addEventListener("click", () => {
     runtime.roomHost?.reconnectSignaling();
@@ -6285,9 +6391,15 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
       }
       render();
     },
-    onKicked: (msg) => {
+    onKicked: (msg, { banned = false } = {}) => {
       leavePhoneRoom();
-      showToast(msg || "You were removed from this game by the host.", "error");
+      showToast(
+        msg ||
+          (banned
+            ? "You were banned from this game by the host."
+            : "You were removed from this game by the host. You can rejoin with the Game PIN."),
+        "error"
+      );
     },
     onError: (msg) => showToast(msg, "error"),
   });
@@ -6403,6 +6515,7 @@ function leavePhoneRoom() {
   clearPhoneSession();
   sessionStorage.removeItem("guilty_tracker_tab_role");
   runtime.isPhoneClient = false;
+  runtime.phonePlayerId = "";
   runtime.phoneRoomView = null;
   runtime.phoneDisconnected = false;
   runtime.phoneDraftSlips = [];
