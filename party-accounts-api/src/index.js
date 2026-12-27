@@ -13,6 +13,96 @@ const SYNC_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // No 0/O/1/I ambiguit
 const ALLOWED_PLATFORMS = new Set(["guilty_tracker", "party_hub"]);
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
 const MODE_KEY_RE = /^[a-z0-9_]{2,40}$/;
+const GOOGLE_CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs";
+const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
+const AVATAR_COLORS = ["#1ED760", "#FF6B6B", "#4ECDC4", "#FFD93D", "#A78BFA", "#F472B6", "#38BDF8", "#FB923C"];
+
+let cachedGoogleJwks = { keys: null, expiresAt: 0 };
+
+function base64UrlToUint8Array(str) {
+  const base64 = str.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decodeBase64UrlJson(str) {
+  const bytes = base64UrlToUint8Array(str);
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+async function getGoogleJwks() {
+  const now = Date.now();
+  if (cachedGoogleJwks.keys && now < cachedGoogleJwks.expiresAt) {
+    return cachedGoogleJwks.keys;
+  }
+  const resp = await fetch(GOOGLE_CERTS_URL);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Google JWKS (${resp.status})`);
+  }
+  const data = await resp.json();
+  const keys = Array.isArray(data?.keys) ? data.keys : [];
+  const cacheControl = resp.headers.get("Cache-Control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 3600 * 1000;
+  cachedGoogleJwks = { keys, expiresAt: now + maxAgeMs };
+  return keys;
+}
+
+async function verifyGoogleIdToken(idToken, expectedClientId) {
+  const parts = String(idToken || "").split(".");
+  if (parts.length !== 3) {
+    throw new Error("Malformed Google ID token.");
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeBase64UrlJson(headerB64);
+  const payload = decodeBase64UrlJson(payloadB64);
+
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("Unsupported Google token algorithm.");
+  }
+
+  const keys = await getGoogleJwks();
+  const jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    throw new Error("Google signing key not found.");
+  }
+
+  const cryptoKey = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+
+  const signedData = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const signature = base64UrlToUint8Array(signatureB64);
+  const isValid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, signature, signedData);
+  if (!isValid) {
+    throw new Error("Invalid Google token signature.");
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!GOOGLE_ISSUERS.has(payload.iss)) {
+    throw new Error("Invalid Google token issuer.");
+  }
+  if (payload.aud !== expectedClientId) {
+    throw new Error("Google token audience mismatch.");
+  }
+  if (!payload.exp || Number(payload.exp) <= nowSec) {
+    throw new Error("Google token has expired.");
+  }
+  if (!payload.sub) {
+    throw new Error("Google token missing subject.");
+  }
+
+  return payload;
+}
 
 function parseAllowedOrigins(env) {
   const raw = String(env.ALLOWED_ORIGINS || "*").trim();
@@ -355,6 +445,103 @@ export default {
             expiresAt,
           },
           200,
+          corsHeaders
+        );
+      }
+
+      // POST /api/auth/google
+      if (path === "/api/auth/google" && request.method === "POST") {
+        const clientId = String(env.GOOGLE_CLIENT_ID || "").trim();
+        if (!clientId) {
+          return errorResponse(
+            "Google Sign-In is not configured on the server yet (missing GOOGLE_CLIENT_ID).",
+            "google_not_configured",
+            500,
+            corsHeaders
+          );
+        }
+
+        const body = await readJsonBody(request);
+        if (!body || !body.credential) {
+          return errorResponse("Missing Google credential token.", "bad_request", 400, corsHeaders);
+        }
+        const platform = sanitizePlatform(body.platform) || "guilty_tracker";
+
+        let payload;
+        try {
+          payload = await verifyGoogleIdToken(body.credential, clientId);
+        } catch (err) {
+          return errorResponse(
+            `Google token verification failed: ${err?.message || "invalid token"}`,
+            "invalid_google_token",
+            401,
+            corsHeaders
+          );
+        }
+
+        const subjectHash = await sha256Hex(`google:${payload.sub}`);
+
+        let userRow = await env.DB.prepare(
+          `SELECT u.id, u.display_name, u.avatar_color, u.created_at, u.updated_at
+           FROM auth_identities a
+           INNER JOIN users u ON u.id = a.user_id
+           WHERE a.provider = 'google' AND a.provider_subject_hash = ?1
+           LIMIT 1`
+        )
+          .bind(subjectHash)
+          .first();
+
+        let isNewUser = false;
+        if (!userRow) {
+          isNewUser = true;
+          const userId = generateId("u");
+          const identityId = generateId("id");
+          const fallbackName = String(payload.name || payload.given_name || "Player").trim();
+          const displayName = sanitizeDisplayName(fallbackName) || "Player";
+          const avatarColor = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
+          const now = Date.now();
+
+          await env.DB.batch([
+            env.DB.prepare(
+              `INSERT INTO users (id, display_name, avatar_color, created_at, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5)`
+            ).bind(userId, displayName, avatarColor, now, now),
+            env.DB.prepare(
+              `INSERT INTO auth_identities (id, user_id, provider, provider_subject_hash, created_at)
+               VALUES (?1, ?2, 'google', ?3, ?4)`
+            ).bind(identityId, userId, subjectHash, now),
+          ]);
+
+          userRow = {
+            id: userId,
+            display_name: displayName,
+            avatar_color: avatarColor,
+            created_at: now,
+            updated_at: now,
+          };
+        }
+
+        const { sessionToken, expiresAt } = await createSession(env, userRow.id, platform);
+
+        await env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND expires_at <= ?2`)
+          .bind(userRow.id, Date.now())
+          .run();
+
+        return jsonResponse(
+          {
+            ok: true,
+            isNewUser,
+            user: {
+              id: userRow.id,
+              displayName: userRow.display_name,
+              avatarColor: userRow.avatar_color,
+              createdAt: userRow.created_at,
+              updatedAt: userRow.updated_at,
+            },
+            sessionToken,
+            expiresAt,
+          },
+          isNewUser ? 201 : 200,
           corsHeaders
         );
       }

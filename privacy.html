@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — Guilty Tracker</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0d0f14;
+      color: #e8ecf1;
+      line-height: 1.65;
+      padding: 40px 20px;
+    }
+    main {
+      max-width: 720px;
+      margin: 0 auto;
+      background: #161a23;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 16px;
+      padding: 32px;
+    }
+    h1 { margin-top: 0; font-size: 1.8rem; }
+    h2 { margin-top: 1.8rem; font-size: 1.15rem; color: #1ed760; }
+    a { color: #1ed760; }
+    .meta { color: #9aa4b2; font-size: 0.9rem; margin-bottom: 1.5rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Privacy Policy</h1>
+    <p class="meta">Last updated: December 27, 2026 &middot; Guilty Tracker &amp; Party Hub Games</p>
+
+    <p>
+      Guilty Tracker and Party Hub Games ("we", "our") let players optionally sign in with their Google account to save game stats, match history, and profile preferences (such as display name and avatar).
+    </p>
+
+    <h2>1. Information We Collect</h2>
+    <p>When you choose to sign in with Google, we receive a verified Google ID token and store only:</p>
+    <ul>
+      <li>A one-way cryptographic hash (SHA-256) of your Google account ID (<code>sub</code>) so we can recognize your account without storing your raw Google identifier or email address.</li>
+      <li>Your chosen display name and avatar color/preferences (initialized from your Google display name on first sign-in, which you can edit anytime).</li>
+      <li>Your game statistics and match history across Guilty Tracker and Party Hub Games.</li>
+    </ul>
+
+    <h2>2. How We Use Information</h2>
+    <p>
+      We use this information solely to authenticate your session and sync your profile, avatars, and game statistics across devices. We never sell, rent, or share your data with third parties for advertising.
+    </p>
+
+    <h2>3. Data Storage &amp; Deletion</h2>
+    <p>
+      Account data and match statistics are stored on Cloudflare D1. Session tokens are stored locally in your browser's <code>localStorage</code> and expire automatically or when you sign out. To request deletion of your account and stats, email <a href="mailto:isaakvanduijn@gmail.com">isaakvanduijn@gmail.com</a>.
+    </p>
+
+    <h2>4. Contact</h2>
+    <p>
+      Questions about this policy? Contact <a href="mailto:isaakvanduijn@gmail.com">isaakvanduijn@gmail.com</a>.
+    </p>
+
+    <p style="margin-top: 2rem;"><a href="/">&larr; Back to Guilty Tracker</a></p>
+  </main>
+</body>
+</html>

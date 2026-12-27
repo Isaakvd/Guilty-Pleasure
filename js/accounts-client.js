@@ -8,10 +8,29 @@
  */
 
 export const ACCOUNTS_API_URL = "https://party-accounts-api.isaakvanduijn.workers.dev";
+export const GOOGLE_CLIENT_ID = "1022925160270-otbvb3hp9rrbga917eio6ujj7icvmsb9.apps.googleusercontent.com";
 
 const STORAGE_SESSION_KEY = "party_accounts_session_v1";
 const STORAGE_API_OVERRIDE_KEY = "party_accounts_api_url";
+const STORAGE_GOOGLE_CLIENT_OVERRIDE_KEY = "party_accounts_google_client_id";
 const STORAGE_RECORDED_MATCHES_KEY = "party_accounts_recorded_matches_v1";
+
+export function getGoogleClientId() {
+  try {
+    return String(
+      window.PARTY_ACCOUNTS_GOOGLE_CLIENT_ID ||
+        localStorage.getItem(STORAGE_GOOGLE_CLIENT_OVERRIDE_KEY) ||
+        GOOGLE_CLIENT_ID ||
+        ""
+    ).trim();
+  } catch {
+    return String(GOOGLE_CLIENT_ID || "").trim();
+  }
+}
+
+export function isGoogleAuthConfigured() {
+  return Boolean(getGoogleClientId());
+}
 
 export function getAccountsApiUrl() {
   let raw = "";
@@ -143,6 +162,21 @@ export async function loginWithSyncCode({ syncCode, platform = "guilty_tracker" 
   const res = await apiRequest("/api/auth/sync-login", {
     method: "POST",
     body: { syncCode, platform },
+  });
+  if (res.ok && res.sessionToken && res.user) {
+    saveStoredSession({
+      sessionToken: res.sessionToken,
+      expiresAt: res.expiresAt,
+      user: res.user,
+    });
+  }
+  return res;
+}
+
+export async function loginWithGoogle({ credential, platform = "guilty_tracker" }) {
+  const res = await apiRequest("/api/auth/google", {
+    method: "POST",
+    body: { credential, platform },
   });
   if (res.ok && res.sessionToken && res.user) {
     saveStoredSession({

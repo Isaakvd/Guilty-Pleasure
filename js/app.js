@@ -3,8 +3,11 @@ import {
   fetchMatchHistory,
   fetchProfile,
   getAccountsApiUrl,
+  getGoogleClientId,
   isAccountsConfigured,
+  isGoogleAuthConfigured,
   loadStoredSession,
+  loginWithGoogle,
   loginWithSyncCode,
   logoutAccount,
   recordMatch,
@@ -8642,6 +8645,16 @@ function renderAccountModal() {
       <p class="small-note" style="margin-bottom:12px;">
         One free account syncs your stats across <strong>Guilty Tracker</strong> and <strong>Party Hub Games</strong>. Guests can always play without signing in.
       </p>
+      ${
+        isGoogleAuthConfigured()
+          ? `<div style="margin-bottom:14px;">
+              <div id="google-signin-btn" style="display:flex;justify-content:center;"></div>
+              <p class="small-note" style="text-align:center;margin-top:8px;opacity:0.75;">or use a guest Sync Code below</p>
+            </div>`
+          : `<div class="account-notice" style="margin-bottom:14px;">
+              <strong>Google Sign-In ready:</strong> Set <code>GOOGLE_CLIENT_ID</code> in <code>js/accounts-client.js</code> and <code>party-accounts-api/wrangler.jsonc</code> to enable the Google button.
+            </div>`
+      }
       <div class="account-tabs">
         <button type="button" class="account-tab ${accountUiState.authTab === "register" ? "is-active" : ""}" data-auth-tab="register">Create profile</button>
         <button type="button" class="account-tab ${accountUiState.authTab === "login" ? "is-active" : ""}" data-auth-tab="login">Use Sync Code</button>
@@ -8789,7 +8802,61 @@ function renderAccountModal() {
   wireAccountModalEvents();
 }
 
+function initGoogleSignInButton() {
+  const container = document.getElementById("google-signin-btn");
+  if (!container) return;
+  const clientId = getGoogleClientId();
+  if (!clientId) return;
+
+  const tryRender = (attemptsLeft = 10) => {
+    if (window.google?.accounts?.id) {
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        callback: async (response) => {
+          if (!response?.credential) return;
+          accountUiState.loading = true;
+          accountUiState.error = "";
+          renderAccountModal();
+
+          const res = await loginWithGoogle({
+            credential: response.credential,
+            platform: "guilty_tracker",
+          });
+          accountUiState.loading = false;
+          if (!res.ok) {
+            accountUiState.error = res.error || "Could not sign in with Google.";
+            renderAccountModal();
+            return;
+          }
+          accountUiState.lastSyncCode = "";
+          accountUiState.profileTab = "stats";
+          updateAccountHeaderUi();
+          await refreshAccountProfileData();
+          showToast(
+            res.isNewUser ? `Welcome, ${res.user.displayName}!` : `Signed in as ${res.user.displayName}!`,
+            "success"
+          );
+        },
+      });
+      container.innerHTML = "";
+      window.google.accounts.id.renderButton(container, {
+        theme: "filled_black",
+        size: "large",
+        shape: "pill",
+        text: "continue_with",
+        width: 280,
+      });
+      return;
+    }
+    if (attemptsLeft > 0) {
+      setTimeout(() => tryRender(attemptsLeft - 1), 250);
+    }
+  };
+  tryRender();
+}
+
 function wireAccountModalEvents() {
+  initGoogleSignInButton();
   dom.accountModalBody?.querySelectorAll("[data-auth-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       accountUiState.authTab = btn.dataset.authTab;

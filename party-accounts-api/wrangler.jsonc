@@ -17,6 +17,7 @@
     }
   ],
   "vars": {
-    "ALLOWED_ORIGINS": "*"
+    "ALLOWED_ORIGINS": "*",
+    "GOOGLE_CLIENT_ID": "1022925160270-otbvb3hp9rrbga917eio6ujj7icvmsb9.apps.googleusercontent.com"
   }
 }
