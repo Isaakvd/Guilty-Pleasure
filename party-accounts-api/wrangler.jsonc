@@ -13,7 +13,7 @@
     {
       "binding": "DB",
       "database_name": "party-accounts-db",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+      "database_id": "f8c25226-79ae-403f-aec9-25629874d457"
     }
   ],
   "vars": {

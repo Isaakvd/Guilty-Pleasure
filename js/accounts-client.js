@@ -7,7 +7,7 @@
  * `localStorage.setItem("party_accounts_api_url", "https://...")`.
  */
 
-export const ACCOUNTS_API_URL = "";
+export const ACCOUNTS_API_URL = "https://party-accounts-api.isaakvanduijn.workers.dev";
 
 const STORAGE_SESSION_KEY = "party_accounts_session_v1";
 const STORAGE_API_OVERRIDE_KEY = "party_accounts_api_url";
