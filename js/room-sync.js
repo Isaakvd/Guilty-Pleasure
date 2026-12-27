@@ -742,6 +742,7 @@ export class KahootRoomHost {
           songsPerPlayer: initialState.songsPerPlayer || 2,
           hideTitleUntilReveal: Boolean(initialState.hideTitleUntilReveal),
           players: initialState.players || [],
+          coHostPlayerId: initialState.coHostPlayerId || null,
           bannedPlayers: initialState.bannedPlayers || [],
         }),
       });

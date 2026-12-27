@@ -549,6 +549,8 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                     if player_id not in kicked:
                         kicked.append(player_id)
                     room["players"] = [p for p in room.get("players", []) if p.get("id") != player_id]
+                    if room.get("coHostPlayerId") == player_id:
+                        room["coHostPlayerId"] = None
                     room["submissions"] = [s for s in room.get("submissions", []) if s.get("playerId") != player_id]
                     room.get("votes", {}).pop(player_id, None)
                     room.get("scores", {}).pop(player_id, None)
@@ -659,7 +661,7 @@ class SongPotHandler(SimpleHTTPRequestHandler):
                         "timerSeconds", "doubleDownEnabled",
                         "songsPerPlayer", "hideTitleUntilReveal", "currentRound",
                         "scores", "doubleDownChips", "timelines", "roundStartedAt", "mrWhite",
-                        "showdown", "twist", "bingo"
+                        "showdown", "twist", "bingo", "coHostPlayerId"
                     ):
                         if key in body:
                             room[key] = body[key]
@@ -821,6 +823,8 @@ def build_player_view(room, player_id):
         "songsPerPlayer": room.get("songsPerPlayer", 2),
         "hideTitleUntilReveal": room.get("hideTitleUntilReveal", False),
         "players": [{k: v for k, v in p.items() if k != "clientId"} for p in room.get("players", [])],
+        "coHostPlayerId": room.get("coHostPlayerId"),
+        "isCoHost": bool(player_id and room.get("coHostPlayerId") == player_id),
         "submissionCounts": counts,
         "mySlips": my_slips,
         "myTimeline": timelines.get(player_id) or [{"id": f"anchor_{int(room.get('hitsterAnchorYear', 2000) or 2000)}", "title": f"{int(room.get('hitsterAnchorYear', 2000) or 2000)} Anchor", "artist": "Starter card", "year": int(room.get("hitsterAnchorYear", 2000) or 2000), "isAnchor": True}],

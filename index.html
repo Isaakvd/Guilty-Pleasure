@@ -37,6 +37,11 @@
       <div class="topbar-actions">
         <button type="button" class="btn-secondary topbar-host-btn" id="btn-header-host">Host a game</button>
 
+        <button type="button" class="account-trigger" id="btn-open-account" aria-label="Account and stats" title="Account &amp; stats">
+          <span class="account-avatar-dot" id="account-avatar-dot" aria-hidden="true"></span>
+          <span id="account-trigger-label">Sign in</span>
+        </button>
+
         <button type="button" class="spotify-trigger hidden" id="btn-open-spotify">
           <span class="spotify-dot" id="spotify-dot" aria-hidden="true"></span>
           <span id="spotify-trigger-label">Connect Spotify</span>
@@ -79,6 +84,22 @@
         </button>
       </div>
       <div class="modal-body" id="spotify-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Shared Account & Cross-Platform Stats Modal -->
+  <div class="modal-backdrop hidden" id="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+    <div class="modal-panel account-modal-panel">
+      <div class="modal-head">
+        <h2 id="account-modal-title">Account &amp; stats</h2>
+        <button type="button" class="icon-btn" id="btn-close-account" aria-label="Close account dialog">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="account-modal-body"></div>
     </div>
   </div>
 

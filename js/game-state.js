@@ -141,6 +141,7 @@ export function createInitialState() {
     doubleDownEnabled: true,
     // Players & rounds
     players: [],
+    coHostPlayerId: null,
     bannedPlayers: [], // [{ id, playerId, clientId, name, color, bannedAt }]
     slips: [],
     potOrder: [],
@@ -329,6 +330,9 @@ export function addPlayer(state, rawName) {
 
 export function removePlayer(state, playerId) {
   state.players = state.players.filter((p) => p.id !== playerId);
+  if (state.coHostPlayerId === playerId) {
+    state.coHostPlayerId = null;
+  }
   delete state.scores[playerId];
   delete state.doubleDownChips[playerId];
   delete state.timelines[playerId];
@@ -1057,6 +1061,9 @@ export function finalizeMrWhiteCardGame(state, { preserveScores = false } = {}) 
   if (!preserveScores) {
     state.roundHistory = [];
     state.scores = {};
+  if (state.coHostPlayerId && !state.players.some((p) => p.id === state.coHostPlayerId)) {
+    state.coHostPlayerId = null;
+  }
     state.doubleDownChips = {};
     state.timelines = {};
   }
@@ -1111,6 +1118,9 @@ export function finalizeAndShufflePot(state, { preserveScores = false, skipShuff
   if (!preserveScores) {
     state.roundHistory = [];
     state.scores = {};
+  if (state.coHostPlayerId && !state.players.some((p) => p.id === state.coHostPlayerId)) {
+    state.coHostPlayerId = null;
+  }
     state.doubleDownChips = {};
     state.timelines = {};
   }
@@ -2490,6 +2500,9 @@ export function resetForRematch(state) {
   state.lastPlaylistUrl = null;
   state.addedToPlaylistSlipIds = [];
   state.scores = {};
+  if (state.coHostPlayerId && !state.players.some((p) => p.id === state.coHostPlayerId)) {
+    state.coHostPlayerId = null;
+  }
   state.doubleDownChips = {};
   state.timelines = {};
   state.mrWhite = { ...base.mrWhite };
@@ -2621,6 +2634,9 @@ export function startPromptShowdownGame(state) {
   }
   state.roundHistory = [];
   state.scores = {};
+  if (state.coHostPlayerId && !state.players.some((p) => p.id === state.coHostPlayerId)) {
+    state.coHostPlayerId = null;
+  }
   state.doubleDownChips = {};
   for (const p of state.players) {
     state.scores[p.id] = 0;

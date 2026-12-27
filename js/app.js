@@ -1,5 +1,17 @@
 import { HITSTER_ERAS, HITSTER_GENRES } from "./music-decks.js";
 import {
+  fetchMatchHistory,
+  fetchProfile,
+  getAccountsApiUrl,
+  isAccountsConfigured,
+  loadStoredSession,
+  loginWithSyncCode,
+  logoutAccount,
+  recordMatch,
+  registerAccount,
+  updateProfile,
+} from "./accounts-client.js";
+import {
   PLAYER_COLORS,
   addPlayer,
   addSlipToPot,
@@ -281,6 +293,8 @@ const runtime = {
   phoneRoomView: null,
   phoneDraftSlips: [],
   phoneClient: null,
+  phoneHostCmdBusy: false,
+  phoneWasCoHost: false,
 };
 
 const dom = {
@@ -288,6 +302,12 @@ const dom = {
   phaseNav: document.getElementById("phase-nav"),
   btnBrandHome: document.getElementById("btn-brand-home"),
   btnHeaderHost: document.getElementById("btn-header-host"),
+  btnOpenAccount: document.getElementById("btn-open-account"),
+  accountAvatarDot: document.getElementById("account-avatar-dot"),
+  accountTriggerLabel: document.getElementById("account-trigger-label"),
+  accountModal: document.getElementById("account-modal"),
+  accountModalBody: document.getElementById("account-modal-body"),
+  btnCloseAccount: document.getElementById("btn-close-account"),
   btnOpenSpotify: document.getElementById("btn-open-spotify"),
   spotifyTriggerLabel: document.getElementById("spotify-trigger-label"),
   btnToggleMute: document.getElementById("btn-toggle-mute"),
@@ -1240,6 +1260,12 @@ dom.scoreboardModal.addEventListener("click", (e) => {
   if (e.target === dom.scoreboardModal) closeScoreboardModal();
 });
 
+dom.btnOpenAccount?.addEventListener("click", openAccountModal);
+dom.btnCloseAccount?.addEventListener("click", closeAccountModal);
+dom.accountModal?.addEventListener("click", (e) => {
+  if (e.target === dom.accountModal) closeAccountModal();
+});
+
 window.addEventListener("resize", () => {
   updateSpotifyButtonUi();
   updateTopbarNav();
@@ -1249,8 +1275,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeSpotifyModal();
     closeScoreboardModal();
+    closeAccountModal();
   }
 });
+
+updateAccountHeaderUi();
 
 /* ==========================================================================
    Spotify Modal
@@ -1698,8 +1727,47 @@ function renderBannedPlayersHtml() {
   `;
 }
 
+function toggleCoHost(playerId) {
+  if (state.mode !== "room") return;
+  const target = getPlayerById(state, playerId);
+  if (!target) return;
+  const isRemoving = state.coHostPlayerId === playerId;
+  state.coHostPlayerId = isRemoving ? null : playerId;
+  persistAndRender();
+  if (!dom.scoreboardModal.classList.contains("hidden")) {
+    openScoreboardModal();
+  }
+  showToast(
+    isRemoving
+      ? `Removed co-host controls from ${target.name}.`
+      : `${target.name} is now a co-host and can control the game from their phone!`,
+    isRemoving ? "default" : "success"
+  );
+}
+
+function renderCoHostBadgeHtml(playerId) {
+  if (state.mode !== "room" || state.coHostPlayerId !== playerId) return "";
+  return `<span class="cohost-badge">★ Co-host</span>`;
+}
+
+function renderCoHostToggleBtnHtml(playerId) {
+  if (state.mode !== "room") return "";
+  const isCoHost = state.coHostPlayerId === playerId;
+  return `<button type="button" class="btn-cohost-link ${isCoHost ? "is-active" : ""}" data-toggle-cohost="${esc(playerId)}" title="${isCoHost ? "Remove co-host controls" : "Give co-host controls on their phone"}">${isCoHost ? "★ Co-host" : "Make co-host"}</button>`;
+}
+
+function isPhoneCoHost(room) {
+  return Boolean(
+    room?.isCoHost ||
+      (room?.coHostPlayerId && runtime.phonePlayerId && room.coHostPlayerId === runtime.phonePlayerId)
+  );
+}
+
 function wirePlayerModerationListeners(container) {
   if (!container) return;
+  container.querySelectorAll("[data-toggle-cohost]").forEach((btn) => {
+    btn.addEventListener("click", () => toggleCoHost(btn.dataset.toggleCohost));
+  });
   container.querySelectorAll("[data-kick-player]").forEach((btn) => {
     btn.addEventListener("click", () => removePlayerFromSession(btn.dataset.kickPlayer));
   });
@@ -1845,7 +1913,7 @@ function renderFullLeaderboardHtml(
                     <div class="player-identity">
                       <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
                       <div class="lb-player-cell">
-                        <span class="player-name">${esc(p.name)}</span>
+                        <span class="player-name">${esc(p.name)} ${renderCoHostBadgeHtml(p.id)}</span>
                         <div class="lb-score-bar" aria-hidden="true">
                           <span class="lb-score-fill" style="width: ${pct}%; background-color: ${esc(p.color)};"></span>
                         </div>
@@ -1875,6 +1943,7 @@ function renderFullLeaderboardHtml(
                     showModeration
                       ? `<td class="col-actions">
                           <div class="player-row-actions">
+                            ${renderCoHostToggleBtnHtml(p.id)}
                             <button type="button" class="btn-subtle-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} (they can rejoin)">Remove</button>
                             ${
                               state.mode === "room"
@@ -2184,6 +2253,8 @@ function buildSanitizedPlayerView(playerId) {
     songsPerPlayer: getRequiredSlipsPerPlayer(state),
     hideTitleUntilReveal: state.hideTitleUntilReveal,
     players: state.players.map(({ clientId, ...rest }) => rest),
+    coHostPlayerId: state.coHostPlayerId || null,
+    isCoHost: Boolean(playerId && state.coHostPlayerId === playerId),
     submissionCounts: counts,
     mySlips,
     myTimeline: state.timelines[playerId] || createStarterTimeline(state.hitsterAnchorYear || 2000),
@@ -2369,6 +2440,10 @@ async function openKahootHostRoom({ preferredPin = "", keepPhase = false } = {})
 }
 
 function handleIncomingPlayerAction(playerId, action, payload = {}) {
+  if (action === "cohost_cmd") {
+    handleCoHostCommand(playerId, String(payload?.command || ""), payload?.payload || {});
+    return;
+  }
   if (state.gameVariant === "music_bingo" && state.phase === "round") {
     if (action === "bingo_daub") {
       toggleBingoMark(state, playerId, payload.cellIndex);
@@ -2421,6 +2496,306 @@ function getNewModeHelpers() {
   };
 }
 
+async function handleCoHostCommand(playerId, command, payload = {}) {
+  if (state.mode !== "room" || !playerId || state.coHostPlayerId !== playerId) {
+    return { ok: false, error: "You are not the assigned co-host." };
+  }
+  const actorName = getPlayerById(state, playerId)?.name || "Co-host";
+
+  switch (command) {
+    case "start_game": {
+      if (state.phase !== "lobby" && state.phase !== "collect") return { ok: false };
+      if (state.gameVariant === "prompt_showdown") {
+        const res = startPromptShowdownGame(state);
+        if (!res.ok) {
+          showToast(res.error, "error");
+          return res;
+        }
+        playPaperDraw();
+        persistAndRender({ clearVotes: true, clearSubmissions: true });
+        showToast(`${actorName} started Prompt Showdown!`, "success");
+        return { ok: true };
+      }
+      if (state.gameVariant === "audio_twist") {
+        const deckRes = populateAudioTwistDeck(state);
+        if (!deckRes.ok) {
+          showToast(deckRes.error, "error");
+          return deckRes;
+        }
+        finalizeAndShufflePot(state, { skipShuffle: true });
+        playPaperDraw();
+        persistAndRender({ clearVotes: true });
+        showToast(`${actorName} started Audio Twist!`, "success");
+        return { ok: true };
+      }
+      if (state.gameVariant === "music_bingo") {
+        const res = startMusicBingoGame(state);
+        if (!res.ok) {
+          showToast(res.error, "error");
+          return res;
+        }
+        playPaperDraw();
+        persistAndRender({ clearVotes: true });
+        autoPlayAndTrackSlip(getCurrentSlip(state));
+        showToast(`${actorName} dealt Music Bingo cards!`, "success");
+        return { ok: true };
+      }
+      if (state.gameVariant === "hitster" && state.hitsterSource !== "players") {
+        const ok = await prepareAndLaunchHitsterDeck();
+        if (!ok) return { ok: false };
+        playPaperDraw();
+        persistAndRender();
+        showToast(`${actorName} started Hitster!`, "success");
+        return { ok: true };
+      }
+      if (state.gameVariant === "mr_white" && state.mrWhiteStyle !== "theme_bring") {
+        const roleRes = assignMrWhiteRoles(state);
+        if (!roleRes.ok) {
+          showToast(roleRes.error, "error");
+          return roleRes;
+        }
+        finalizeMrWhiteCardGame(state, { preserveScores: state.mrWhite.roundNumber > 1 });
+        playPaperDraw();
+        persistAndRender({ clearVotes: true });
+        showToast(`${actorName} dealt Mr. White cards!`, "success");
+        return { ok: true };
+      }
+      const res = finalizeAndShufflePot(state, {
+        preserveScores: state.gameVariant === "mr_white" && state.mrWhite.roundNumber > 1,
+      });
+      if (!res.ok) {
+        showToast(res.error, "error");
+        return res;
+      }
+      playPaperDraw();
+      persistAndRender({ clearVotes: true });
+      showToast(`${actorName} sealed the pot and started the game!`, "success");
+      return { ok: true };
+    }
+    case "reveal_round": {
+      if (state.phase !== "round") return { ok: false };
+      if (state.gameVariant === "prompt_showdown") {
+        if (state.roundSubPhase !== "showdown_vote") return { ok: false };
+        clearAutoRevealCountdown();
+        revealCurrentRound(state);
+        playRevealChord();
+        persistAndRender();
+        showToast(`${actorName} revealed the showdown votes!`);
+        return { ok: true };
+      }
+      if (state.gameVariant === "music_bingo") {
+        if (!state.bingo) return { ok: false };
+        state.bingo.currentRevealed = true;
+        playRevealChord();
+        persistAndRender();
+        showToast(`${actorName} revealed the current track.`);
+        return { ok: true };
+      }
+      if (state.roundSubPhase !== "playing") return { ok: false };
+      const slip = getCurrentSlip(state);
+      if (!slip) return { ok: false };
+      clearAutoRevealCountdown();
+      revealCurrentRound(state);
+      startRoundRevealSequence(slip);
+      showToast(`${actorName} revealed the round!`);
+      return { ok: true };
+    }
+    case "skip_to_standings": {
+      if (state.phase !== "round" || state.roundSubPhase !== "reveal") return { ok: true };
+      if (runtime.revealStage === "standings") return { ok: true };
+      clearRevealTimers();
+      runtime.revealStage = "standings";
+      persistAndRender();
+      return { ok: true };
+    }
+    case "next_round": {
+      if (state.phase !== "round") return { ok: false };
+      clearRevealTimers();
+      clearAutoRevealCountdown();
+      stopPreviewAudio();
+      if (state.gameVariant === "music_bingo") {
+        const b = state.bingo;
+        if (!b || !Array.isArray(b.callQueue)) return { ok: false };
+        if (b.callIndex + 1 < b.callQueue.length) {
+          b.callIndex += 1;
+          b.currentRevealed = false;
+          state.roundIndex = b.callIndex;
+          playPaperDraw();
+          persistAndRender();
+          autoPlayAndTrackSlip(getCurrentSlip(state));
+          showToast(`${actorName} played the next Bingo track.`);
+        } else {
+          state.phase = "finished";
+          playRevealChord();
+          persistAndRender();
+          showToast(`${actorName} finished Music Bingo!`);
+        }
+        return { ok: true };
+      }
+      const hasNext = advanceToNextRound(state);
+      if (hasNext) {
+        playPaperDraw();
+        runtime.blitzEndBeepedFor = null;
+        runtime.revealStage = "standings";
+        persistAndRender({ clearVotes: true });
+        autoPlayAndTrackSlip(getCurrentSlip(state));
+        showToast(`${actorName} moved to the next round.`);
+      } else {
+        playRevealChord();
+        persistAndRender();
+        showToast(`${actorName} opened the final podium!`);
+      }
+      return { ok: true };
+    }
+    case "skip_round": {
+      if (state.phase !== "round") return { ok: false };
+      clearRevealTimers();
+      clearAutoRevealCountdown();
+      stopPreviewAudio();
+      const hasNext = advanceToNextRound(state);
+      if (hasNext) {
+        playPaperDraw();
+        runtime.blitzEndBeepedFor = null;
+        runtime.revealStage = "standings";
+        persistAndRender({ clearVotes: true });
+        autoPlayAndTrackSlip(getCurrentSlip(state));
+        showToast(`${actorName} skipped to the next round.`);
+      } else {
+        playRevealChord();
+        persistAndRender();
+        showToast(`${actorName} skipped to the final podium.`);
+      }
+      return { ok: true };
+    }
+    case "skip_to_podium": {
+      if (state.phase !== "round") return { ok: false };
+      clearRevealTimers();
+      clearAutoRevealCountdown();
+      stopPreviewAudio();
+      state.phase = "finished";
+      state.currentVotes = {};
+      state.currentVoteMeta = {};
+      state.roundStartedAt = null;
+      playRevealChord();
+      persistAndRender({ clearVotes: true });
+      showToast(`${actorName} ended the game and opened the podium.`);
+      return { ok: true };
+    }
+    case "mrwhite_start_vote": {
+      if (state.phase !== "round" || state.gameVariant !== "mr_white") return { ok: false };
+      if (state.roundSubPhase !== "mrwhite_discuss" && state.roundSubPhase !== "mrwhite_cards") return { ok: false };
+      startMrWhiteVoting(state);
+      playPaperDraw();
+      persistAndRender({ clearVotes: true });
+      showToast(`${actorName} opened the elimination vote!`);
+      return { ok: true };
+    }
+    case "mrwhite_tally": {
+      if (state.phase !== "round" || state.gameVariant !== "mr_white") return { ok: false };
+      if (state.roundSubPhase !== "mrwhite_vote") return { ok: false };
+      clearAutoRevealCountdown();
+      if (state.mrWhiteStyle === "theme_bring") {
+        revealMrWhiteVote(state);
+        playRevealChord();
+        persistAndRender();
+        showToast(`${actorName} revealed the Mr. White vote!`);
+      } else {
+        tallyMrWhiteEliminationVote(state);
+        playRevealChord();
+        persistAndRender();
+        showToast(`${actorName} tallied the votes!`);
+      }
+      return { ok: true };
+    }
+    case "mrwhite_next_clue": {
+      if (state.phase !== "round" || state.gameVariant !== "mr_white") return { ok: false };
+      if (state.roundSubPhase === "mrwhite_tie") {
+        skipMrWhiteTieElimination(state);
+        playPaperDraw();
+        persistAndRender({ clearVotes: true });
+        showToast(`${actorName} skipped elimination and started the next clue round.`);
+        return { ok: true };
+      }
+      if (state.roundSubPhase === "mrwhite_eliminated") {
+        advanceMrWhiteClueRound(state);
+        playPaperDraw();
+        persistAndRender({ clearVotes: true });
+        showToast(`${actorName} started the next clue round.`);
+        return { ok: true };
+      }
+      return { ok: false };
+    }
+    case "mrwhite_rematch": {
+      if (state.phase !== "round" || state.gameVariant !== "mr_white" || state.roundSubPhase !== "mrwhite_reveal") {
+        return { ok: false };
+      }
+      startNextMrWhiteRound(state);
+      playPaperDraw();
+      persistAndRender({ clearVotes: true, clearSubmissions: true });
+      showToast(`${actorName} started the next Mr. White match!`, "success");
+      return { ok: true };
+    }
+    case "showdown_start_listen": {
+      if (state.phase !== "round" || state.gameVariant !== "prompt_showdown") return { ok: false };
+      if (state.roundSubPhase !== "showdown_submit") return { ok: false };
+      const entries = (state.slips || []).filter((s) => s.title);
+      if (entries.length === 0) {
+        showToast("Wait for at least 1 song before listening.", "error");
+        return { ok: false };
+      }
+      state.showdown.entries = entries.sort(() => Math.random() - 0.5);
+      state.showdown.listenIndex = 0;
+      state.roundSubPhase = "showdown_listen";
+      playPaperDraw();
+      persistAndRender({ clearVotes: true });
+      autoPlayAndTrackSlip(state.showdown.entries[0]);
+      showToast(`${actorName} started listening to the entries!`);
+      return { ok: true };
+    }
+    case "showdown_next_song": {
+      if (state.phase !== "round" || state.gameVariant !== "prompt_showdown") return { ok: false };
+      if (state.roundSubPhase !== "showdown_listen") return { ok: false };
+      const entries = state.showdown?.entries || [];
+      if ((state.showdown?.listenIndex || 0) + 1 < entries.length) {
+        state.showdown.listenIndex = (state.showdown.listenIndex || 0) + 1;
+        stopPreviewAudio();
+        playPaperDraw();
+        persistAndRender();
+        autoPlayAndTrackSlip(entries[state.showdown.listenIndex]);
+      } else {
+        stopPreviewAudio();
+        state.roundSubPhase = "showdown_vote";
+        state.roundStartedAt = Date.now();
+        playPaperDraw();
+        persistAndRender({ clearVotes: true });
+        showToast(`${actorName} opened voting!`);
+      }
+      return { ok: true };
+    }
+    case "showdown_start_vote": {
+      if (state.phase !== "round" || state.gameVariant !== "prompt_showdown") return { ok: false };
+      if (state.roundSubPhase !== "showdown_listen") return { ok: false };
+      stopPreviewAudio();
+      state.roundSubPhase = "showdown_vote";
+      state.roundStartedAt = Date.now();
+      playPaperDraw();
+      persistAndRender({ clearVotes: true });
+      showToast(`${actorName} opened voting!`);
+      return { ok: true };
+    }
+    case "play_again": {
+      if (state.phase !== "finished") return { ok: false };
+      resetForRematch(state);
+      playPaperDraw();
+      persistAndRender({ clearVotes: true, clearSubmissions: true });
+      showToast(`${actorName} started a rematch!`, "success");
+      return { ok: true };
+    }
+    default:
+      return { ok: false, error: "Unknown host command." };
+  }
+}
+
 async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = false } = {}) {
   if (!runtime.roomHost || !state.roomCode) return;
   const slip = state.phase === "round" ? getCurrentSlip(state) : null;
@@ -2467,6 +2842,7 @@ async function syncHostMirrorToLocal({ clearVotes = false, clearSubmissions = fa
     songsPerPlayer: getRequiredSlipsPerPlayer(state),
     hideTitleUntilReveal: state.hideTitleUntilReveal,
     players: state.players,
+    coHostPlayerId: state.coHostPlayerId || null,
     bannedPlayers: state.bannedPlayers || [],
     scores: state.scores,
     doubleDownChips: state.doubleDownChips,
@@ -4335,10 +4711,11 @@ function renderCollectRoomHost() {
                       <li class="leaderboard-row">
                         <div class="player-identity">
                           <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
-                          <span class="player-name">${esc(p.name)}</span>
+                          <span class="player-name">${esc(p.name)} ${renderCoHostBadgeHtml(p.id)}</span>
                         </div>
                         <div class="player-row-actions">
                           ${rightText}
+                          ${renderCoHostToggleBtnHtml(p.id)}
                           <button type="button" class="btn-subtle-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} (they can rejoin)">Remove</button>
                           <button type="button" class="btn-danger-link" data-ban-player="${esc(p.id)}" title="Ban ${esc(p.name)} (blocks rejoining)">Ban</button>
                         </div>
@@ -6492,6 +6869,7 @@ function renderRoundRecapListHtml() {
 
 function renderFinished() {
   stopPreviewAudio();
+  syncHostMatchStatsIfSignedIn();
   const board = getDetailedLeaderboard(state);
   const winner = board[0];
   const awards = computeClubAwards(state);
@@ -6783,6 +7161,8 @@ function getPhoneScreenSignature(room) {
     room.isMrWhite ? "1" : "0",
     room.secretTheme || "",
     room.myMrWhiteEliminated ? "1" : "0",
+    room.isCoHost ? "1" : "0",
+    room.coHostPlayerId || "",
     isRound ? (room.players ? room.players.length : 0) : "",
     room.myMrWhiteEliminated ? (room.voteCount || 0) : "",
     isRound ? (room.myVote || "") : "",
@@ -6847,6 +7227,20 @@ async function connectAsPhonePlayer(pin, name, { silent = false } = {}) {
       const prevSig = getPhoneScreenSignature(prevRoom);
       const nextSig = getPhoneScreenSignature(roomView);
       const wasDisconnected = runtime.phoneDisconnected;
+      const wasCoHost = Boolean(runtime.phoneWasCoHost);
+      const nowCoHost = Boolean(
+        roomView?.isCoHost ||
+          (roomView?.coHostPlayerId && runtime.phonePlayerId && roomView.coHostPlayerId === runtime.phonePlayerId)
+      );
+      runtime.phoneWasCoHost = nowCoHost;
+      if (prevRoom && wasCoHost !== nowCoHost) {
+        showToast(
+          nowCoHost
+            ? "You're now a co-host! Use the gold Host controls bar to run the game."
+            : "The host removed your co-host controls.",
+          nowCoHost ? "success" : "default"
+        );
+      }
       runtime.phoneRoomView = roomView;
       runtime.phoneDisconnected = false;
       savePhoneSession({
@@ -7042,7 +7436,185 @@ function leavePhoneRoom() {
   render();
 }
 
+function renderPhoneCoHostPanelHtml(room) {
+  if (!isPhoneCoHost(room)) return "";
+  const busy = runtime.phoneHostCmdBusy;
+  const players = Array.isArray(room.players) ? room.players : [];
+  let statusText = "";
+  let buttonsHtml = "";
+
+  if (room.phase === "lobby" || room.phase === "collect") {
+    const required = room.songsPerPlayer || 0;
+    const doneCount =
+      required > 0 ? players.filter((p) => (room.submissionCounts?.[p.id] || 0) >= required).length : players.length;
+    const canStart =
+      room.gameVariant === "mr_white" || room.gameVariant === "prompt_showdown"
+        ? players.length >= 3
+        : players.length >= 1;
+    statusText =
+      required > 0
+        ? `${doneCount}/${players.length} players finished dropping songs`
+        : `${players.length} player${players.length === 1 ? "" : "s"} in lobby`;
+    buttonsHtml = `
+      <button type="button" class="btn-primary" data-phone-host-cmd="start_game" ${canStart && !busy ? "" : "disabled"}>
+        ${busy ? "Starting..." : required > 0 ? "Seal pot & start →" : "Start game →"}
+      </button>
+    `;
+  } else if (room.phase === "round") {
+    const r = room.currentRound || {};
+    const sub = r.subPhase || "playing";
+    const isLast = r.roundNumber && r.totalRounds ? r.roundNumber >= r.totalRounds : false;
+
+    if (room.gameVariant === "mr_white") {
+      if (sub === "mrwhite_discuss" || sub === "mrwhite_cards") {
+        statusText = `Mr. White · Match ${r.roundNumber || 1} · Clue Round ${r.clueRound || 1}`;
+        buttonsHtml = `
+          <button type="button" class="btn-primary" data-phone-host-cmd="mrwhite_start_vote" ${busy ? "disabled" : ""}>Open vote →</button>
+          <button type="button" class="btn-secondary" data-phone-host-cmd="skip_to_podium" ${busy ? "disabled" : ""}>End → Podium</button>
+        `;
+      } else if (sub === "mrwhite_vote") {
+        statusText = `Voting · ${room.voteCount || 0} votes locked`;
+        buttonsHtml = `
+          <button type="button" class="btn-primary" data-phone-host-cmd="mrwhite_tally" ${busy ? "disabled" : ""}>Tally / reveal vote →</button>
+        `;
+      } else if (sub === "mrwhite_tie" || sub === "mrwhite_eliminated") {
+        statusText = sub === "mrwhite_tie" ? "Vote tied" : "Elimination revealed";
+        buttonsHtml = `
+          <button type="button" class="btn-primary" data-phone-host-cmd="mrwhite_next_clue" ${busy ? "disabled" : ""}>${sub === "mrwhite_tie" ? "Skip elim & continue →" : "Next clue round →"}</button>
+        `;
+      } else if (sub === "mrwhite_reveal") {
+        statusText = "Match complete";
+        buttonsHtml = `
+          <button type="button" class="btn-primary" data-phone-host-cmd="mrwhite_rematch" ${busy ? "disabled" : ""}>Next match →</button>
+          <button type="button" class="btn-secondary" data-phone-host-cmd="skip_to_podium" ${busy ? "disabled" : ""}>End → Podium</button>
+        `;
+      }
+    } else if (room.gameVariant === "prompt_showdown") {
+      const sd = room.showdown || {};
+      if (sub === "showdown_submit") {
+        statusText = `Round ${sd.roundNumber || 1}/${sd.totalRounds || 5} · Waiting for songs`;
+        buttonsHtml = `
+          <button type="button" class="btn-primary" data-phone-host-cmd="showdown_start_listen" ${busy ? "disabled" : ""}>Start listening →</button>
+        `;
+      } else if (sub === "showdown_listen") {
+        const idx = (sd.listenIndex || 0) + 1;
+        const total = (sd.entries || []).length;
+        statusText = `Listening ${idx}/${Math.max(1, total)}`;
+        buttonsHtml = `
+          <button type="button" class="btn-primary" data-phone-host-cmd="showdown_next_song" ${busy ? "disabled" : ""}>${idx < total ? "Next song →" : "Open voting →"}</button>
+          <button type="button" class="btn-secondary" data-phone-host-cmd="showdown_start_vote" ${busy ? "disabled" : ""}>Vote now</button>
+        `;
+      } else if (sub === "showdown_vote") {
+        statusText = `Voting · ${room.voteCount || 0}/${players.length} locked`;
+        buttonsHtml = `
+          <button type="button" class="btn-primary" data-phone-host-cmd="reveal_round" ${busy ? "disabled" : ""}>Reveal winner →</button>
+        `;
+      } else if (sub === "showdown_reveal") {
+        statusText = `Prompt ${sd.roundNumber || 1}/${sd.totalRounds || 5} revealed`;
+        buttonsHtml = `
+          <button type="button" class="btn-primary" data-phone-host-cmd="next_round" ${busy ? "disabled" : ""}>${sd.roundNumber >= sd.totalRounds ? "Final podium →" : "Next prompt →"}</button>
+        `;
+      }
+    } else if (room.gameVariant === "music_bingo") {
+      const b = room.bingo || {};
+      statusText = `Track ${(b.callIndex || 0) + 1}/${b.totalCalls || 0}`;
+      buttonsHtml = `
+        ${!b.currentRevealed ? `<button type="button" class="btn-secondary" data-phone-host-cmd="reveal_round" ${busy ? "disabled" : ""}>Reveal track</button>` : ""}
+        <button type="button" class="btn-primary" data-phone-host-cmd="next_round" ${busy ? "disabled" : ""}>Next track →</button>
+        <button type="button" class="btn-secondary" data-phone-host-cmd="skip_to_podium" ${busy ? "disabled" : ""}>End → Podium</button>
+      `;
+    } else if (!r.revealed) {
+      statusText = `Round ${r.roundNumber || 1}/${r.totalRounds || 1} · ${room.voteCount || 0}/${players.length} locked`;
+      buttonsHtml = `
+        <button type="button" class="btn-primary" data-phone-host-cmd="reveal_round" ${busy ? "disabled" : ""}>Reveal round</button>
+        <button type="button" class="btn-secondary" data-phone-host-cmd="skip_round" ${busy ? "disabled" : ""}>Skip →</button>
+        <button type="button" class="btn-secondary" data-phone-host-cmd="skip_to_podium" ${busy ? "disabled" : ""}>End → Podium</button>
+      `;
+    } else if (r.revealStage === "suspense" || r.revealStage === "spotlight") {
+      statusText = `Revealing Round ${r.roundNumber || 1}/${r.totalRounds || 1}`;
+      buttonsHtml = `
+        <button type="button" class="btn-secondary" data-phone-host-cmd="skip_to_standings" ${busy ? "disabled" : ""}>Skip to standings</button>
+        <button type="button" class="btn-primary" data-phone-host-cmd="next_round" ${busy ? "disabled" : ""}>${isLast ? "Final podium →" : "Next round →"}</button>
+      `;
+    } else {
+      statusText = `Round ${r.roundNumber || 1}/${r.totalRounds || 1} revealed`;
+      buttonsHtml = `
+        <button type="button" class="btn-primary" data-phone-host-cmd="next_round" ${busy ? "disabled" : ""}>${isLast ? "See final podium →" : "Next round →"}</button>
+        ${!isLast ? `<button type="button" class="btn-secondary" data-phone-host-cmd="skip_to_podium" ${busy ? "disabled" : ""}>End → Podium</button>` : ""}
+      `;
+    }
+  } else if (room.phase === "finished") {
+    statusText = "Game complete";
+    buttonsHtml = `
+      <button type="button" class="btn-primary" data-phone-host-cmd="play_again" ${busy ? "disabled" : ""}>Play again (same group)</button>
+    `;
+  }
+
+  if (!buttonsHtml) return "";
+
+  return `
+    <div class="cohost-controls-card" id="phone-cohost-controls">
+      <div class="cohost-controls-head">
+        <span class="cohost-badge">★ Host controls</span>
+        <span class="small-note">${esc(statusText)}</span>
+      </div>
+      <div class="cohost-controls-actions">${buttonsHtml}</div>
+    </div>
+  `;
+}
+
+function mountAndWirePhoneCoHostControls(room) {
+  document.getElementById("phone-cohost-controls")?.remove();
+  if (!room || !isPhoneCoHost(room)) return;
+  const html = renderPhoneCoHostPanelHtml(room);
+  if (!html) return;
+
+  const wrapper = document.createElement("div");
+  wrapper.innerHTML = html.trim();
+  const card = wrapper.firstElementChild;
+  if (!card) return;
+
+  const hostContainer = dom.main.firstElementChild;
+  if (hostContainer) {
+    hostContainer.prepend(card);
+  } else {
+    dom.main.prepend(card);
+  }
+
+  card.querySelectorAll("[data-phone-host-cmd]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (runtime.phoneHostCmdBusy || !runtime.phoneClient) return;
+      const command = btn.dataset.phoneHostCmd;
+
+      if (command === "skip_round" && !window.confirm("Skip directly to the next round without revealing this one?")) {
+        return;
+      }
+      if (command === "skip_to_podium" && !window.confirm("End the game now and jump to the final podium?")) {
+        return;
+      }
+
+      runtime.phoneHostCmdBusy = true;
+      renderPhoneClient();
+      try {
+        await runtime.phoneClient.sendAction("cohost_cmd", { command });
+      } catch (err) {
+        showToast(err.message || "Could not run host control.", "error");
+      } finally {
+        runtime.phoneHostCmdBusy = false;
+        renderPhoneClient();
+      }
+    });
+  });
+}
+
 function renderPhoneClient() {
+  renderPhoneClientBody();
+  if (runtime.phoneRoomView) {
+    mountAndWirePhoneCoHostControls(runtime.phoneRoomView);
+  }
+}
+
+function renderPhoneClientBody() {
   if (!runtime.phoneRoomView) {
     dom.main.innerHTML = `
       <section class="kahoot-landing">
@@ -7857,6 +8429,10 @@ function renderPhoneClient() {
     return;
   }
 
+  if (room.phase === "finished") {
+    syncPhoneMatchStatsIfSignedIn(room);
+  }
+
   dom.main.innerHTML = `
     <section class="handoff-stage">
       ${reconnectBanner}
@@ -7865,6 +8441,473 @@ function renderPhoneClient() {
     </section>
   `;
   wirePhoneReconnect();
+}
+
+/* ==========================================================================
+   Shared Accounts & Cross-Platform Stats Modal (Guilty Tracker + Party Hub)
+   ========================================================================== */
+
+const ACCOUNT_MODE_LABELS = {
+  guilty_pot: "Guilty Pot",
+  hitster: "Hitster",
+  mr_white: "Mr. White",
+  prompt_showdown: "Prompt Showdown",
+  audio_twist: "Audio Twist",
+  music_bingo: "Music Bingo",
+};
+
+const accountUiState = {
+  authTab: "register", // register | login
+  profileTab: "stats", // stats | history | edit
+  selectedColor: PLAYER_COLORS[0] || "#1ED760",
+  lastSyncCode: "",
+  profileData: null,
+  history: [],
+  loading: false,
+  error: "",
+  lastSyncedMatchKey: "",
+};
+
+function updateAccountHeaderUi() {
+  if (!dom.btnOpenAccount || !dom.accountTriggerLabel || !dom.accountAvatarDot) return;
+  const session = loadStoredSession();
+  if (session?.user) {
+    dom.btnOpenAccount.classList.add("is-signed-in");
+    dom.accountTriggerLabel.textContent = session.user.displayName || "Account";
+    dom.accountAvatarDot.style.backgroundColor = session.user.avatarColor || "var(--accent)";
+  } else {
+    dom.btnOpenAccount.classList.remove("is-signed-in");
+    dom.accountTriggerLabel.textContent = "Sign in";
+    dom.accountAvatarDot.style.backgroundColor = "";
+  }
+}
+
+function openAccountModal() {
+  if (!dom.accountModal || !dom.accountModalBody) return;
+  accountUiState.error = "";
+  dom.accountModal.classList.remove("hidden");
+  renderAccountModal();
+
+  const session = loadStoredSession();
+  if (session?.user && isAccountsConfigured()) {
+    refreshAccountProfileData();
+  }
+}
+
+function closeAccountModal() {
+  if (!dom.accountModal) return;
+  dom.accountModal.classList.add("hidden");
+}
+
+async function refreshAccountProfileData() {
+  accountUiState.loading = true;
+  renderAccountModal();
+  const [profileRes, historyRes] = await Promise.all([fetchProfile(), fetchMatchHistory(15)]);
+  accountUiState.loading = false;
+  if (profileRes.ok) {
+    accountUiState.profileData = profileRes;
+    accountUiState.selectedColor = profileRes.user?.avatarColor || PLAYER_COLORS[0];
+    accountUiState.error = "";
+  } else if (profileRes.code !== "signed_out") {
+    accountUiState.error = profileRes.error || "Could not load account profile.";
+  }
+  if (historyRes.ok && Array.isArray(historyRes.history)) {
+    accountUiState.history = historyRes.history;
+  }
+  updateAccountHeaderUi();
+  renderAccountModal();
+}
+
+function formatModeLabel(modeKey) {
+  if (ACCOUNT_MODE_LABELS[modeKey]) return ACCOUNT_MODE_LABELS[modeKey];
+  return String(modeKey || "")
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function formatRelativeDate(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  try {
+    return new Date(n).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  } catch {
+    return "";
+  }
+}
+
+function buildCurrentMatchKey() {
+  const baseId = state.roomCode || "local";
+  const roundPart = state.roundStartedAt || (state.roundHistory?.length || 0);
+  const playersSig = (state.players || []).map((p) => p.id).sort().join(",").slice(0, 24);
+  return `gt_${baseId}_${state.gameVariant || "game"}_${roundPart}_${playersSig}`.slice(0, 96);
+}
+
+async function syncHostMatchStatsIfSignedIn() {
+  const session = loadStoredSession();
+  if (!session?.user || !isAccountsConfigured()) return;
+  const matchKey = buildCurrentMatchKey();
+  if (accountUiState.lastSyncedMatchKey === matchKey) return;
+
+  const board = getDetailedLeaderboard(state);
+  if (!board.length) return;
+
+  const targetName = String(session.user.displayName || "").trim().toLowerCase();
+  const matchedIndex = board.findIndex((p) => String(p.name || "").trim().toLowerCase() === targetName);
+  const placement = matchedIndex >= 0 ? matchedIndex + 1 : 1;
+  const score = matchedIndex >= 0 ? Math.max(0, Number(board[matchedIndex].score) || 0) : 0;
+
+  if (matchedIndex < 0) return;
+
+  accountUiState.lastSyncedMatchKey = matchKey;
+  const res = await recordMatch({
+    matchKey,
+    platform: "guilty_tracker",
+    gameMode: state.gameVariant || "guilty_pot",
+    playerCount: board.length,
+    score,
+    placement,
+  });
+  if (res.ok && !res.alreadyRecorded && !res.skipped) {
+    showToast("Match stats saved to your account!", "success");
+  }
+}
+
+async function syncPhoneMatchStatsIfSignedIn(room) {
+  const session = loadStoredSession();
+  if (!session?.user || !isAccountsConfigured() || !room || !runtime.phonePlayerId) return;
+
+  const players = Array.isArray(room.players) ? room.players : [];
+  if (!players.length) return;
+  const matchKey = `gt_${room.roomCode || "room"}_${room.gameVariant || "game"}_${room.roundHistory?.length || players.length}`.slice(0, 96);
+  if (accountUiState.lastSyncedMatchKey === matchKey) return;
+
+  const sorted = [...players]
+    .map((p) => ({ id: p.id, score: Math.max(0, Number(room.scores?.[p.id]) || 0) }))
+    .sort((a, b) => b.score - a.score);
+  const idx = sorted.findIndex((p) => p.id === runtime.phonePlayerId);
+  if (idx < 0) return;
+
+  accountUiState.lastSyncedMatchKey = matchKey;
+  const res = await recordMatch({
+    matchKey,
+    platform: "guilty_tracker",
+    gameMode: room.gameVariant || "guilty_pot",
+    playerCount: sorted.length,
+    score: sorted[idx].score,
+    placement: idx + 1,
+  });
+  if (res.ok && !res.alreadyRecorded && !res.skipped) {
+    showToast("Match stats saved to your account!", "success");
+  }
+}
+
+function renderAccountModal() {
+  if (!dom.accountModalBody) return;
+  const session = loadStoredSession();
+  const configured = isAccountsConfigured();
+  const apiUrl = getAccountsApiUrl();
+
+  const noticeHtml = !configured
+    ? `<div class="account-notice">
+        <strong>Setup needed:</strong> Deploy <code>party-accounts-api</code> to Cloudflare Workers + D1 and set <code>ACCOUNTS_API_URL</code> in <code>js/accounts-client.js</code>.
+      </div>`
+    : "";
+
+  const errorHtml = accountUiState.error
+    ? `<div class="account-notice">${esc(accountUiState.error)}</div>`
+    : "";
+
+  const syncCodeBannerHtml = accountUiState.lastSyncCode
+    ? `<div class="account-sync-banner">
+        <span class="small-note"><strong>Save your Sync Code!</strong> Use it to sign in on your phone and on Party Hub Games. It is only shown once.</span>
+        <div class="account-sync-code" id="account-sync-code-value">${esc(accountUiState.lastSyncCode)}</div>
+        <div class="account-actions-row">
+          <button type="button" class="btn-secondary" id="btn-copy-sync-code">Copy Sync Code</button>
+          <button type="button" class="btn-secondary" id="btn-dismiss-sync-code">I saved it</button>
+        </div>
+      </div>`
+    : "";
+
+  if (!session?.user) {
+    const colorSwatches = PLAYER_COLORS.slice(0, 8)
+      .map(
+        (color) =>
+          `<button type="button" class="account-color-swatch ${accountUiState.selectedColor === color ? "is-selected" : ""}" data-account-color="${esc(color)}" style="background-color:${esc(color)};" aria-label="Choose color ${esc(color)}"></button>`
+      )
+      .join("");
+
+    dom.accountModalBody.innerHTML = `
+      ${noticeHtml}
+      ${errorHtml}
+      <p class="small-note" style="margin-bottom:12px;">
+        One free account syncs your stats across <strong>Guilty Tracker</strong> and <strong>Party Hub Games</strong>. Guests can always play without signing in.
+      </p>
+      <div class="account-tabs">
+        <button type="button" class="account-tab ${accountUiState.authTab === "register" ? "is-active" : ""}" data-auth-tab="register">Create profile</button>
+        <button type="button" class="account-tab ${accountUiState.authTab === "login" ? "is-active" : ""}" data-auth-tab="login">Use Sync Code</button>
+      </div>
+      ${
+        accountUiState.authTab === "register"
+          ? `<form class="account-form" id="account-register-form">
+              <div class="account-field">
+                <label for="account-name-input">Display name</label>
+                <input id="account-name-input" type="text" maxlength="28" placeholder="Your club name" required />
+              </div>
+              <div class="account-field">
+                <label>Avatar color</label>
+                <div class="account-color-row">${colorSwatches}</div>
+              </div>
+              <button type="submit" class="btn-primary" ${accountUiState.loading ? "disabled" : ""}>
+                ${accountUiState.loading ? "Creating..." : "Create free profile"}
+              </button>
+            </form>`
+          : `<form class="account-form" id="account-login-form">
+              <div class="account-field">
+                <label for="account-sync-input">Sync Code</label>
+                <input id="account-sync-input" type="text" maxlength="20" placeholder="GP-XXXX-XXXX-XXXX" required />
+              </div>
+              <button type="submit" class="btn-primary" ${accountUiState.loading ? "disabled" : ""}>
+                ${accountUiState.loading ? "Signing in..." : "Sign in"}
+              </button>
+            </form>`
+      }
+      ${apiUrl ? `<p class="small-note" style="margin-top:12px;opacity:0.7;">Connected to: ${esc(apiUrl)}</p>` : ""}
+    `;
+    wireAccountModalEvents();
+    return;
+  }
+
+  const user = accountUiState.profileData?.user || session.user;
+  const summary = accountUiState.profileData?.summary || {
+    totalGames: 0,
+    totalWins: 0,
+    winRate: 0,
+    totalPoints: 0,
+  };
+  const platforms = accountUiState.profileData?.platforms || {
+    guilty_tracker: { gamesPlayed: 0, wins: 0, totalPoints: 0, modes: {} },
+    party_hub: { gamesPlayed: 0, wins: 0, totalPoints: 0, modes: {} },
+  };
+
+  const renderPlatformCard = (label, data) => {
+    const modeEntries = Object.entries(data?.modes || {});
+    return `
+      <div class="account-platform-card">
+        <div class="account-platform-head">
+          <strong>${esc(label)}</strong>
+          <span class="small-note">${data?.wins || 0}W · ${data?.gamesPlayed || 0}G · ${data?.totalPoints || 0} pts</span>
+        </div>
+        ${
+          modeEntries.length
+            ? `<div class="account-mode-list">
+                ${modeEntries
+                  .map(
+                    ([modeKey, m]) =>
+                      `<div class="account-mode-row">
+                        <span>${esc(formatModeLabel(modeKey))}</span>
+                        <span>${m.wins}W / ${m.gamesPlayed}G · Best ${m.bestScore}</span>
+                      </div>`
+                  )
+                  .join("")}
+              </div>`
+            : `<p class="small-note">No matches recorded yet.</p>`
+        }
+      </div>
+    `;
+  };
+
+  const editSwatches = PLAYER_COLORS.slice(0, 8)
+    .map(
+      (color) =>
+        `<button type="button" class="account-color-swatch ${accountUiState.selectedColor === color ? "is-selected" : ""}" data-account-color="${esc(color)}" style="background-color:${esc(color)};" aria-label="Choose color ${esc(color)}"></button>`
+    )
+    .join("");
+
+  let tabContent = "";
+  if (accountUiState.profileTab === "history") {
+    tabContent = accountUiState.history.length
+      ? `<div class="account-history-list">
+          ${accountUiState.history
+            .map(
+              (h) => `<div class="account-history-row">
+                <div>
+                  <strong>${esc(formatModeLabel(h.gameMode))}</strong>
+                  <span class="small-note"> · ${h.platform === "party_hub" ? "Party Hub" : "Guilty Tracker"} · ${esc(formatRelativeDate(h.playedAt))}</span>
+                </div>
+                <span>#${h.placement} · ${h.score} pts</span>
+              </div>`
+            )
+            .join("")}
+        </div>`
+      : `<p class="small-note">Finish a game while signed in to see your match history here.</p>`;
+  } else if (accountUiState.profileTab === "edit") {
+    tabContent = `
+      <form class="account-form" id="account-edit-form">
+        <div class="account-field">
+          <label for="account-edit-name">Display name</label>
+          <input id="account-edit-name" type="text" maxlength="28" value="${esc(user.displayName || "")}" required />
+        </div>
+        <div class="account-field">
+          <label>Avatar color</label>
+          <div class="account-color-row">${editSwatches}</div>
+        </div>
+        <button type="submit" class="btn-primary" ${accountUiState.loading ? "disabled" : ""}>Save changes</button>
+      </form>
+    `;
+  } else {
+    tabContent = `
+      <div class="account-stats-grid">
+        <div class="account-stat-card"><strong>${summary.totalGames}</strong><span>Games</span></div>
+        <div class="account-stat-card"><strong>${summary.totalWins}</strong><span>Wins (${summary.winRate}%)</span></div>
+        <div class="account-stat-card"><strong>${summary.totalPoints}</strong><span>Points</span></div>
+      </div>
+      ${renderPlatformCard("Guilty Tracker", platforms.guilty_tracker)}
+      ${renderPlatformCard("Party Hub Games", platforms.party_hub)}
+    `;
+  }
+
+  dom.accountModalBody.innerHTML = `
+    ${noticeHtml}
+    ${errorHtml}
+    ${syncCodeBannerHtml}
+    <div class="account-profile-head">
+      <div class="account-avatar-badge" style="background-color:${esc(user.avatarColor || "#1ED760")};">${esc(getInitials(user.displayName || "?"))}</div>
+      <div class="account-profile-meta">
+        <strong>${esc(user.displayName || "Player")}</strong>
+        <span class="small-note">Synced across Guilty Tracker &amp; Party Hub</span>
+      </div>
+      <button type="button" class="btn-secondary" id="btn-account-logout">Sign out</button>
+    </div>
+    <div class="account-tabs" style="grid-template-columns: repeat(3, 1fr);">
+      <button type="button" class="account-tab ${accountUiState.profileTab === "stats" ? "is-active" : ""}" data-profile-tab="stats">Stats</button>
+      <button type="button" class="account-tab ${accountUiState.profileTab === "history" ? "is-active" : ""}" data-profile-tab="history">History</button>
+      <button type="button" class="account-tab ${accountUiState.profileTab === "edit" ? "is-active" : ""}" data-profile-tab="edit">Profile</button>
+    </div>
+    ${accountUiState.loading ? `<p class="small-note">Syncing stats…</p>` : tabContent}
+  `;
+
+  wireAccountModalEvents();
+}
+
+function wireAccountModalEvents() {
+  dom.accountModalBody?.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      accountUiState.authTab = btn.dataset.authTab;
+      accountUiState.error = "";
+      renderAccountModal();
+    });
+  });
+
+  dom.accountModalBody?.querySelectorAll("[data-profile-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      accountUiState.profileTab = btn.dataset.profileTab;
+      accountUiState.error = "";
+      renderAccountModal();
+    });
+  });
+
+  dom.accountModalBody?.querySelectorAll("[data-account-color]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      accountUiState.selectedColor = btn.dataset.accountColor;
+      renderAccountModal();
+    });
+  });
+
+  document.getElementById("btn-copy-sync-code")?.addEventListener("click", async () => {
+    if (!accountUiState.lastSyncCode) return;
+    try {
+      await navigator.clipboard.writeText(accountUiState.lastSyncCode);
+      showToast("Sync Code copied!", "success");
+    } catch {
+      showToast("Select and copy the Sync Code manually.", "info");
+    }
+  });
+
+  document.getElementById("btn-dismiss-sync-code")?.addEventListener("click", () => {
+    accountUiState.lastSyncCode = "";
+    renderAccountModal();
+  });
+
+  document.getElementById("btn-account-logout")?.addEventListener("click", async () => {
+    await logoutAccount();
+    accountUiState.profileData = null;
+    accountUiState.history = [];
+    accountUiState.lastSyncCode = "";
+    updateAccountHeaderUi();
+    renderAccountModal();
+    showToast("Signed out.", "info");
+  });
+
+  document.getElementById("account-register-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const nameInput = document.getElementById("account-name-input");
+    const displayName = nameInput?.value?.trim() || "";
+    accountUiState.loading = true;
+    accountUiState.error = "";
+    renderAccountModal();
+
+    const res = await registerAccount({
+      displayName,
+      avatarColor: accountUiState.selectedColor,
+      platform: "guilty_tracker",
+    });
+    accountUiState.loading = false;
+    if (!res.ok) {
+      accountUiState.error = res.error || "Could not create profile.";
+      renderAccountModal();
+      return;
+    }
+    accountUiState.lastSyncCode = res.syncCode || "";
+    accountUiState.profileTab = "stats";
+    updateAccountHeaderUi();
+    await refreshAccountProfileData();
+    showToast(`Welcome, ${res.user.displayName}!`, "success");
+  });
+
+  document.getElementById("account-login-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const syncInput = document.getElementById("account-sync-input");
+    const syncCode = syncInput?.value?.trim() || "";
+    accountUiState.loading = true;
+    accountUiState.error = "";
+    renderAccountModal();
+
+    const res = await loginWithSyncCode({ syncCode, platform: "guilty_tracker" });
+    accountUiState.loading = false;
+    if (!res.ok) {
+      accountUiState.error = res.error || "Could not sign in.";
+      renderAccountModal();
+      return;
+    }
+    accountUiState.lastSyncCode = "";
+    accountUiState.profileTab = "stats";
+    updateAccountHeaderUi();
+    await refreshAccountProfileData();
+    showToast(`Signed in as ${res.user.displayName}!`, "success");
+  });
+
+  document.getElementById("account-edit-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const nameInput = document.getElementById("account-edit-name");
+    const displayName = nameInput?.value?.trim() || "";
+    accountUiState.loading = true;
+    accountUiState.error = "";
+    renderAccountModal();
+
+    const res = await updateProfile({
+      displayName,
+      avatarColor: accountUiState.selectedColor,
+    });
+    accountUiState.loading = false;
+    if (!res.ok) {
+      accountUiState.error = res.error || "Could not update profile.";
+      renderAccountModal();
+      return;
+    }
+    updateAccountHeaderUi();
+    await refreshAccountProfileData();
+    showToast("Profile updated!", "success");
+  });
 }
 
 function wirePhoneReconnect() {
