@@ -2243,7 +2243,235 @@ export function computeClubAwards(state) {
     }
   }
 
+  // Cross-mode awards from detailed stats
+  const detailed = getDetailedLeaderboard(state);
+  const hasStreakAward = awards.some((a) => a.title === "Hot streak");
+  if (!hasStreakAward && state.gameVariant !== "prompt_showdown" && state.gameVariant !== "music_bingo") {
+    const topStreak = [...detailed].sort((a, b) => b.bestStreak - a.bestStreak)[0];
+    if (topStreak && topStreak.bestStreak >= 3) {
+      awards.push({
+        title: "Hot streak",
+        player: topStreak,
+        detail: `${topStreak.bestStreak} right in a row`,
+      });
+    }
+  }
+
+  const topSpeed = [...detailed].sort((a, b) => b.speedBonusCount - a.speedBonusCount)[0];
+  if (topSpeed && topSpeed.speedBonusCount >= 2) {
+    awards.push({
+      title: "Fastest fingers",
+      player: topSpeed,
+      detail: `${topSpeed.speedBonusCount} fast ${topSpeed.speedBonusCount === 1 ? "bonus" : "bonuses"}`,
+    });
+  }
+
+  const topHighRoller = [...detailed].sort((a, b) => b.doubleDownHits - a.doubleDownHits)[0];
+  if (topHighRoller && topHighRoller.doubleDownHits >= 1 && state.doubleDownEnabled) {
+    awards.push({
+      title: "High roller",
+      player: topHighRoller,
+      detail: `${topHighRoller.doubleDownHits}/${topHighRoller.doubleDownHits + topHighRoller.doubleDownMisses} double-down wins`,
+    });
+  }
+
   return awards;
+}
+
+export function getDetailedLeaderboard(state) {
+  const history = Array.isArray(state.roundHistory) ? state.roundHistory : [];
+  const bingoWinners = state.bingo?.winners || [];
+
+  const rows = [...state.players].map((p) => {
+    let correctCount = 0;
+    let voteAttempts = 0;
+    let currentStreak = 0;
+    let bestStreak = 0;
+    let speedBonusCount = 0;
+    let doubleDownHits = 0;
+    let doubleDownMisses = 0;
+    let ownerRounds = 0;
+    let sneakyCount = 0;
+    let timesSpotted = 0;
+    let promptWins = 0;
+    let promptVotes = 0;
+    let mrWhiteWins = 0;
+    let bonusPoints = 0;
+    let runningScore = 0;
+    let lastDelta = 0;
+    const scoreHistory = [];
+
+    for (let idx = 0; idx < history.length; idx++) {
+      const r = history[idx];
+      const delta = r.pointDeltas?.[p.id] || 0;
+      runningScore = Math.max(0, runningScore + delta);
+      scoreHistory.push(runningScore);
+      if (idx === history.length - 1) lastDelta = delta;
+
+      if (r.type === "prompt_showdown") {
+        if ((r.winnerIds || []).includes(p.id)) promptWins++;
+        for (const e of r.entries || []) {
+          if (e.playerId === p.id) {
+            promptVotes += (r.voteCounts || {})[e.id] || 0;
+          }
+        }
+      }
+
+      if (r.type === "guilty_pot" && r.ownerId === p.id) {
+        ownerRounds++;
+        timesSpotted += r.correctGuessers || 0;
+        if (r.sneakyAwarded) sneakyCount++;
+      }
+
+      const entry = (r.voteBreakdown || []).find((v) => v.voterId === p.id);
+      if (entry) {
+        if (entry.bonusDelta) bonusPoints += entry.bonusDelta;
+        if (entry.speedBonus) speedBonusCount++;
+        if (entry.usedDoubleDown) {
+          if (entry.isCorrect) doubleDownHits++;
+          else doubleDownMisses++;
+        }
+
+        if (r.type === "mr_white") {
+          if (entry.isCorrect) {
+            correctCount++;
+            mrWhiteWins++;
+            currentStreak++;
+            if (currentStreak > bestStreak) bestStreak = currentStreak;
+          } else {
+            currentStreak = 0;
+          }
+          voteAttempts++;
+        } else if (!entry.isOwner && r.type !== "prompt_showdown") {
+          voteAttempts++;
+          if (entry.isCorrect) {
+            correctCount++;
+            currentStreak++;
+            if (currentStreak > bestStreak) bestStreak = currentStreak;
+          } else {
+            currentStreak = 0;
+          }
+        } else if (r.type === "prompt_showdown") {
+          voteAttempts++;
+          if (entry.isCorrect) {
+            correctCount++;
+            currentStreak++;
+            if (currentStreak > bestStreak) bestStreak = currentStreak;
+          } else {
+            currentStreak = 0;
+          }
+        }
+      }
+    }
+
+    const accuracyPct = voteAttempts > 0 ? Math.round((correctCount / voteAttempts) * 100) : 0;
+    const timelineLen = Math.max(0, (state.timelines[p.id]?.length || 1) - 1);
+    const bingoWin = bingoWinners.find((w) => w.playerId === p.id) || null;
+
+    return {
+      ...p,
+      score: state.scores[p.id] || 0,
+      chipsLeft: state.doubleDownChips[p.id] ?? 0,
+      timelineCount: timelineLen,
+      correctCount,
+      voteAttempts,
+      accuracyPct,
+      currentStreak,
+      bestStreak,
+      speedBonusCount,
+      doubleDownHits,
+      doubleDownMisses,
+      ownerRounds,
+      sneakyCount,
+      timesSpotted,
+      promptWins,
+      promptVotes,
+      mrWhiteWins,
+      bonusPoints,
+      lastDelta,
+      scoreHistory,
+      bingoRank: bingoWin?.rank || null,
+      bingoPattern: bingoWin?.patternLabel || "",
+      bingoCallNumber: bingoWin?.callNumber || null,
+    };
+  });
+
+  rows.sort((a, b) => b.score - a.score || b.correctCount - a.correctCount || a.name.localeCompare(b.name));
+  return rows.map((row, idx) => ({ ...row, rank: idx + 1 }));
+}
+
+export function computeGameHighlights(state) {
+  const history = Array.isArray(state.roundHistory) ? state.roundHistory : [];
+  const board = getDetailedLeaderboard(state);
+
+  const totalRounds = history.length;
+  const totalPlayers = state.players.length;
+  const totalTracks =
+    state.gameVariant === "mr_white"
+      ? history.reduce((sum, r) => sum + ((r.slips || []).length || 0), 0)
+      : state.gameVariant === "prompt_showdown"
+        ? history.reduce((sum, r) => sum + ((r.entries || []).length || 0), 0)
+        : state.gameVariant === "audio_twist"
+          ? history.reduce((sum, r) => sum + (r.trackA ? 1 : 0) + (r.trackB ? 1 : 0), 0)
+          : state.gameVariant === "music_bingo"
+            ? (state.bingo?.callIndex || 0) + 1
+            : history.length;
+
+  const totalAttempts = board.reduce((sum, p) => sum + p.voteAttempts, 0);
+  const totalCorrect = board.reduce((sum, p) => sum + p.correctCount, 0);
+  const roomAccuracyPct = totalAttempts > 0 ? Math.round((totalCorrect / totalAttempts) * 100) : 0;
+  const totalSpeedBonuses = board.reduce((sum, p) => sum + p.speedBonusCount, 0);
+  const totalSneaky = history.filter((r) => r.sneakyAwarded).length;
+
+  let biggestRound = null;
+  let hardestRound = null;
+  let easiestRound = null;
+
+  for (const r of history) {
+    for (const [pid, delta] of Object.entries(r.pointDeltas || {})) {
+      if (delta > 0 && (!biggestRound || delta > biggestRound.delta)) {
+        const player = getPlayerById(state, pid);
+        biggestRound = {
+          player,
+          delta,
+          roundNumber: r.roundNumber || 0,
+          title: r.title || r.prompt || "Round",
+        };
+      }
+    }
+
+    if (r.type === "guilty_pot" || r.type === "hitster" || r.type === "audio_twist") {
+      const eligible = (r.voteBreakdown || []).filter((v) => !v.isOwner).length;
+      if (eligible > 0) {
+        const hits = r.correctGuessers || 0;
+        const rate = hits / eligible;
+        const candidate = {
+          roundNumber: r.roundNumber || 0,
+          title: r.title || "Track",
+          artist: r.artist || "",
+          hits,
+          eligible,
+          rate,
+        };
+        if (!hardestRound || rate < hardestRound.rate) hardestRound = candidate;
+        if (!easiestRound || rate > easiestRound.rate) easiestRound = candidate;
+      }
+    }
+  }
+
+  return {
+    totalRounds,
+    totalPlayers,
+    totalTracks,
+    totalAttempts,
+    totalCorrect,
+    roomAccuracyPct,
+    totalSpeedBonuses,
+    totalSneaky,
+    biggestRound,
+    hardestRound,
+    easiestRound,
+  };
 }
 
 export function resetForRematch(state) {

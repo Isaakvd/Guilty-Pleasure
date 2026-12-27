@@ -1,6 +1,6 @@
 """
-SongPot local server (Python 3.13, zero external dependencies).
-Serves the SongPot web app on http://127.0.0.1:8080 (Spotify PKCE compliant)
+Guilty Tracker local server (Python 3.13, zero external dependencies).
+Serves the Guilty Tracker web app on http://127.0.0.1:8080 (Spotify PKCE compliant)
 and across the local Wi-Fi network so club members can join from their phones.
 
 Features:
@@ -98,7 +98,7 @@ def fetch_json_url(url, timeout=6):
 class SongPotHandler(SimpleHTTPRequestHandler):
     def log_message(self, format_str, *args):
         # Compact server logging
-        print(f"[SongPot] {self.address_string()} - {format_str % args}")
+        print(f"[Guilty Tracker] {self.address_string()} - {format_str % args}")
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
@@ -870,7 +870,7 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down SongPot server.")
+        print("\nShutting down Guilty Tracker server.")
         server.server_close()
 
 

@@ -1,5 +1,5 @@
 /**
- * Spotify integration module for SongPot.
+ * Spotify integration module for Guilty Tracker.
  * Supports:
  * 1) Full Spotify OAuth 2.0 PKCE via popup callback window (with same-tab fallback)
  *    - Works on local http://127.0.0.1:<port>/callback.html AND static hosts like GitHub Pages!
@@ -201,7 +201,7 @@ export async function beginSpotifyLogin(clientId = "") {
     throw new Error("Spotify blocks 'localhost'. Switch to http://127.0.0.1 first.");
   }
   if (!window.crypto || !window.crypto.subtle) {
-    throw new Error("Web Crypto is required. Open SongPot via HTTPS or http://127.0.0.1:8080.");
+    throw new Error("Web Crypto is required. Open Guilty Tracker via HTTPS or http://127.0.0.1:8080.");
   }
 
   const verifier = generateRandomString(64);

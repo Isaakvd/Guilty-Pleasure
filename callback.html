@@ -40,7 +40,7 @@
       var state = params.get("state") || "";
       var error = params.get("error") || "";
 
-      // 1) If opened as a popup from SongPot, hand the code back and close cleanly
+      // 1) If opened as a popup from Guilty Tracker, hand the code back and close cleanly
       if (window.opener && !window.opener.closed) {
         try {
           window.opener.postMessage(
@@ -61,7 +61,7 @@
         }
       }
 
-      // 2) Same-tab redirect back to SongPot main page
+      // 2) Same-tab redirect back to Guilty Tracker main page
       var target = new URL("./index.html", window.location.href);
       if (code) target.searchParams.set("code", code);
       if (state) target.searchParams.set("state", state);

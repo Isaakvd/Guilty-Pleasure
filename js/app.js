@@ -15,6 +15,7 @@ import {
   clearSavedGameState,
   clearVote,
   computeClubAwards,
+  computeGameHighlights,
   computeHitsterRangeAndAnchor,
   computeMrWhiteRoleCounts,
   createInitialState,
@@ -34,6 +35,7 @@ import {
   getBingoUniqueSquaresFromPool,
   getCurrentSlip,
   getCurrentTwistRound,
+  getDetailedLeaderboard,
   getFilteredHitsterPool,
   getHitsterDeckLabel,
   getInitials,
@@ -261,6 +263,9 @@ const runtime = {
   revealAutoPaused: false,
   revealSuspenseTimer: null,
   revealAutoTimer: null,
+  // Host leaderboard & end-of-game view state
+  hostShowLeaderboard: true,
+  finishedTab: "recap",
   // Phone / PIN player mode
   isPhoneClient: false,
   phoneRoomPin: "",
@@ -1629,8 +1634,242 @@ function wirePlayerModerationListeners(container) {
   });
 }
 
+function renderScoreSparklineSvg(scoreHistory, color = "#1ED760") {
+  if (!Array.isArray(scoreHistory) || scoreHistory.length < 2) return "";
+  const w = 72;
+  const h = 24;
+  const pad = 2;
+  const maxVal = Math.max(1, ...scoreHistory);
+  const stepX = (w - pad * 2) / (scoreHistory.length - 1);
+  const pts = scoreHistory.map((v, i) => {
+    const x = pad + i * stepX;
+    const y = h - pad - (v / maxVal) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const lastPt = pts[pts.length - 1].split(",");
+  return `<svg class="score-sparkline" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">
+    <polyline points="${pts.join(" ")}" fill="none" stroke="${esc(color)}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.85" />
+    <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="2.5" fill="${esc(color)}" />
+  </svg>`;
+}
+
+function getGameModeDisplayName() {
+  switch (state.gameVariant) {
+    case "hitster":
+      return `Hitster · ${getHitsterDeckLabel(state)}`;
+    case "mr_white":
+      return "Music Mr. White";
+    case "prompt_showdown":
+      return "Prompt Showdown";
+    case "audio_twist":
+      return `Audio Twist · ${getAudioTwistStyleLabel(state)}`;
+    case "music_bingo":
+      return "Music Bingo";
+    default:
+      return "Guilty Pot";
+  }
+}
+
+function getModeStatHeaderAndCell(player) {
+  if (state.gameVariant === "hitster" && state.hitsterStyle === "timeline") {
+    return {
+      header: "Timeline",
+      value: `${player.timelineCount} ${player.timelineCount === 1 ? "card" : "cards"}`,
+    };
+  }
+  if (state.gameVariant === "guilty_pot") {
+    const parts = [];
+    if (player.ownerRounds > 0) {
+      parts.push(
+        player.sneakyCount > 0
+          ? `${player.sneakyCount} sneaky`
+          : `Spotted ${player.timesSpotted}×`
+      );
+    }
+    if (state.doubleDownEnabled) {
+      parts.push(`${player.chipsLeft} ${player.chipsLeft === 1 ? "chip" : "chips"}`);
+    }
+    return {
+      header: player.ownerRounds > 0 ? "Stealth" : "Chips",
+      value: parts.length > 0 ? parts.join(" · ") : "—",
+    };
+  }
+  if (state.gameVariant === "prompt_showdown") {
+    return {
+      header: "Wins / Votes",
+      value: `${player.promptWins}W · ${player.promptVotes} votes`,
+    };
+  }
+  if (state.gameVariant === "music_bingo") {
+    return {
+      header: "Bingo",
+      value: player.bingoRank ? `#${player.bingoRank} ${player.bingoPattern || "Bingo"}` : "Playing",
+    };
+  }
+  if (state.doubleDownEnabled) {
+    return {
+      header: "Chips",
+      value: `${player.chipsLeft} left`,
+    };
+  }
+  return {
+    header: "Fast",
+    value: player.speedBonusCount > 0 ? `${player.speedBonusCount}×` : "—",
+  };
+}
+
+function renderFullLeaderboardHtml(
+  board,
+  { showModeration = false, showSparkline = false, showLastDelta = false, compact = false, votedMap = null } = {}
+) {
+  if (!board || board.length === 0) {
+    return `<p class="small-note" style="margin: 12px 0 0;">No players yet.</p>`;
+  }
+  const maxScore = Math.max(1, ...board.map((p) => p.score));
+  const modeHeader = getModeStatHeaderAndCell(board[0]).header;
+  const hasAnyHistory = state.roundHistory && state.roundHistory.length > 0;
+
+  return `
+    <div class="leaderboard-table-wrap ${compact ? "is-compact" : ""}">
+      <table class="full-lb-table">
+        <thead>
+          <tr>
+            <th class="col-rank">#</th>
+            <th>Player</th>
+            ${votedMap ? `<th class="col-num">Vote</th>` : ""}
+            <th class="col-num">Right</th>
+            <th class="col-num">Streak</th>
+            <th class="col-mode">${esc(modeHeader)}</th>
+            ${showSparkline && hasAnyHistory ? `<th class="col-spark">Trend</th>` : ""}
+            <th class="col-score">Score</th>
+            ${showModeration ? `<th class="col-actions"><span class="sr-only">Actions</span></th>` : ""}
+          </tr>
+        </thead>
+        <tbody>
+          ${board
+            .map((p, i) => {
+              const rank = p.rank || i + 1;
+              const pct = Math.max(0, Math.min(100, Math.round((p.score / maxScore) * 100)));
+              const modeCell = getModeStatHeaderAndCell(p).value;
+              const hasVoted = votedMap ? Boolean(votedMap[p.id]) : false;
+              const accuracyText =
+                p.voteAttempts > 0 ? `${p.correctCount}/${p.voteAttempts} (${p.accuracyPct}%)` : `${p.correctCount}`;
+              const streakText = p.bestStreak >= 2 ? `${p.bestStreak}×` : "—";
+              const deltaHtml =
+                showLastDelta && p.lastDelta !== 0
+                  ? `<span class="${p.lastDelta > 0 ? "reveal-points" : "reveal-delta-neg"} lb-delta">${p.lastDelta > 0 ? `+${p.lastDelta}` : p.lastDelta}</span>`
+                  : "";
+              const rankClass = rank === 1 ? "is-rank-1" : rank === 2 ? "is-rank-2" : rank === 3 ? "is-rank-3" : "";
+
+              return `
+                <tr class="full-lb-row ${rankClass}">
+                  <td class="col-rank"><span class="lb-rank-num">${rank}</span></td>
+                  <td>
+                    <div class="player-identity">
+                      <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
+                      <div class="lb-player-cell">
+                        <span class="player-name">${esc(p.name)}</span>
+                        <div class="lb-score-bar" aria-hidden="true">
+                          <span class="lb-score-fill" style="width: ${pct}%; background-color: ${esc(p.color)};"></span>
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                  ${
+                    votedMap
+                      ? `<td class="col-num"><span class="lb-vote-state ${hasVoted ? "is-voted" : ""}">${hasVoted ? "Locked" : "—"}</span></td>`
+                      : ""
+                  }
+                  <td class="col-num">${esc(accuracyText)}</td>
+                  <td class="col-num">${esc(streakText)}</td>
+                  <td class="col-mode">${esc(modeCell)}</td>
+                  ${
+                    showSparkline && hasAnyHistory
+                      ? `<td class="col-spark">${renderScoreSparklineSvg(p.scoreHistory, p.color)}</td>`
+                      : ""
+                  }
+                  <td class="col-score">
+                    <div class="lb-score-wrap">
+                      ${deltaHtml}
+                      <span class="lb-score-val">${p.score}</span>
+                    </div>
+                  </td>
+                  ${
+                    showModeration
+                      ? `<td class="col-actions">
+                          <div class="player-row-actions">
+                            <button type="button" class="btn-subtle-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} (they can rejoin)">Remove</button>
+                            ${
+                              state.mode === "room"
+                                ? `<button type="button" class="btn-danger-link" data-ban-player="${esc(p.id)}" title="Ban ${esc(p.name)} (blocks rejoining)">Ban</button>`
+                                : ""
+                            }
+                          </div>
+                        </td>`
+                      : ""
+                  }
+                </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderHostLiveLeaderboardHtml() {
+  const board = getDetailedLeaderboard(state);
+  const subtitle =
+    state.gameVariant === "mr_white"
+      ? `Match ${state.mrWhite.roundNumber}`
+      : state.gameVariant === "prompt_showdown"
+        ? `Round ${state.showdown?.roundNumber || 1} of ${state.showdown?.totalRounds || state.showdownRoundCount}`
+        : state.gameVariant === "music_bingo"
+          ? `Track ${(state.bingo?.callIndex || 0) + 1} of ${(state.bingo?.callQueue || []).length}`
+          : `Round ${Math.min(state.roundIndex + 1, Math.max(1, state.potOrder.length))} of ${state.potOrder.length}`;
+
+  const showVoted = state.phase === "round" && state.roundSubPhase === "playing" && state.gameVariant !== "mr_white";
+
+  return `
+    <section class="surface-panel host-leaderboard-panel" id="host-live-leaderboard">
+      <div class="host-lb-head">
+        <div>
+          <h2>Full leaderboard</h2>
+          <p class="small-note" style="margin: 2px 0 0;">${esc(subtitle)} · ${board.length} ${board.length === 1 ? "player" : "players"}</p>
+        </div>
+        <button type="button" class="text-btn" id="btn-toggle-host-lb">${runtime.hostShowLeaderboard ? "Collapse" : "Expand"}</button>
+      </div>
+      ${
+        runtime.hostShowLeaderboard
+          ? renderFullLeaderboardHtml(board, {
+              showModeration: true,
+              showSparkline: state.roundHistory.length >= 2,
+              showLastDelta: state.roundHistory.length >= 1,
+              compact: true,
+              votedMap: showVoted ? state.currentVotes : null,
+            })
+          : ""
+      }
+    </section>
+  `;
+}
+
+function wireHostLiveLeaderboard() {
+  const wrap = document.getElementById("host-live-leaderboard");
+  if (!wrap) return;
+  document.getElementById("btn-toggle-host-lb")?.addEventListener("click", () => {
+    runtime.hostShowLeaderboard = !runtime.hostShowLeaderboard;
+    const parent = wrap.parentElement;
+    if (parent) {
+      wrap.outerHTML = renderHostLiveLeaderboardHtml();
+      wireHostLiveLeaderboard();
+    }
+  });
+  wirePlayerModerationListeners(wrap);
+}
+
 function openScoreboardModal() {
-  const board = getSortedLeaderboard(state);
+  const board = getDetailedLeaderboard(state);
   const subtitle =
     state.gameVariant === "mr_white"
       ? `Music Mr. White · Match ${state.mrWhite.roundNumber}`
@@ -1642,35 +1881,13 @@ function openScoreboardModal() {
             ? `Audio Twist · Round ${Math.min(state.roundIndex + 1, Math.max(1, (state.twist?.rounds || []).length))} of ${(state.twist?.rounds || []).length}`
             : `Round ${Math.min(state.roundIndex + 1, Math.max(1, state.potOrder.length))} of ${state.potOrder.length}`;
   dom.scoreboardModalBody.innerHTML = `
-    <p class="small-note">${esc(subtitle)}</p>
-    <ul class="leaderboard-list">
-      ${board
-        .map(
-          (p, i) => `
-          <li class="leaderboard-row">
-            <div class="player-identity">
-              <span class="leaderboard-rank">${i + 1}</span>
-              <span class="player-avatar" style="background-color: ${esc(p.color)}">${esc(getInitials(p.name))}</span>
-              <div>
-                <div class="player-name">${esc(p.name)}</div>
-                <div class="small-note">
-                  ${state.gameVariant === "hitster" && state.hitsterStyle === "timeline" ? `${p.timelineCount} timeline ${p.timelineCount === 1 ? "card" : "cards"}` : `${p.correctCount} right`}${state.doubleDownEnabled ? ` · ${p.chipsLeft} ${p.chipsLeft === 1 ? "chip" : "chips"}` : ""}
-                </div>
-              </div>
-            </div>
-            <div class="player-row-actions">
-              <span class="leaderboard-score">${p.score}</span>
-              <button type="button" class="btn-subtle-link" data-kick-player="${esc(p.id)}" title="Remove ${esc(p.name)} (they can rejoin)">Remove</button>
-              ${
-                state.mode === "room"
-                  ? `<button type="button" class="btn-danger-link" data-ban-player="${esc(p.id)}" title="Ban ${esc(p.name)} (blocks rejoining)">Ban</button>`
-                  : ""
-              }
-            </div>
-          </li>`
-        )
-        .join("")}
-    </ul>
+    <p class="small-note" style="margin-bottom: 12px;">${esc(subtitle)}</p>
+    ${renderFullLeaderboardHtml(board, {
+      showModeration: true,
+      showSparkline: state.roundHistory.length >= 2,
+      showLastDelta: state.roundHistory.length >= 1,
+      compact: true,
+    })}
     ${renderBannedPlayersHtml()}
   `;
   wirePlayerModerationListeners(dom.scoreboardModalBody);
@@ -5480,6 +5697,12 @@ function renderRoundPlaying(slip, pinBadgeText) {
       const stageAudio = document.getElementById("stage-preview-audio");
       if (stageAudio) runtime.previewAudioEl = stageAudio;
     }
+
+    const hostLb = document.getElementById("host-live-leaderboard");
+    if (hostLb) {
+      hostLb.outerHTML = renderHostLiveLeaderboardHtml();
+      wireHostLiveLeaderboard();
+    }
     return;
   }
 
@@ -5541,6 +5764,8 @@ function renderRoundPlaying(slip, pinBadgeText) {
           ${renderRoundVotingPanelHtml(slip, isHitster, voteTitle, votedCount)}
         </div>
       </section>
+
+      ${renderHostLiveLeaderboardHtml()}
     </div>
   `;
 
@@ -5553,6 +5778,7 @@ function renderRoundPlaying(slip, pinBadgeText) {
   wireVoteStatusBar({ roundKey: voteRoundKey, onReveal: triggerReveal, onRerender: () => renderRoundPlaying(slip, pinBadgeText) });
   wireRoundSpotifyToolbar(slip);
   wireRoundVotingPanel(slip, triggerReveal);
+  wireHostLiveLeaderboard();
 }
 
 function renderVotingAreaHtml(
@@ -6094,15 +6320,90 @@ function renderRoundReveal(slip) {
    View 5: Final Podium
    ========================================================================== */
 
+function renderRoundRecapListHtml() {
+  const history = Array.isArray(state.roundHistory) ? state.roundHistory : [];
+  if (history.length === 0) {
+    return `<p class="small-note" style="margin-top: 12px;">No round history recorded for this session.</p>`;
+  }
+
+  return `
+    <div class="recap-list">
+      ${history
+        .map((r, idx) => {
+          const roundNum = r.roundNumber || idx + 1;
+          const owner = r.ownerId ? getPlayerById(state, r.ownerId) : null;
+          const entries = Object.entries(r.pointDeltas || {})
+            .map(([pid, delta]) => ({ player: getPlayerById(state, pid), delta }))
+            .filter((x) => x.player && x.delta > 0)
+            .sort((a, b) => b.delta - a.delta);
+          const topScorer = entries[0] || null;
+          const eligible = (r.voteBreakdown || []).filter((v) => !v.isOwner).length;
+          const hits = r.correctGuessers || 0;
+
+          let title = r.title || `Round ${roundNum}`;
+          let subtitle = r.artist || "";
+          let outcomeText = "";
+
+          if (r.type === "prompt_showdown") {
+            title = r.prompt || `Prompt ${roundNum}`;
+            const winnerNames = (r.winnerIds || [])
+              .map((id) => getPlayerById(state, id)?.name)
+              .filter(Boolean)
+              .join(", ");
+            subtitle = `${(r.entries || []).length} songs submitted`;
+            outcomeText = winnerNames ? `Winner: ${winnerNames}` : "Tie round";
+          } else if (r.type === "mr_white") {
+            title = r.civilianSong?.title ? `${r.civilianSong.title} (Match ${roundNum})` : `Match ${roundNum}`;
+            subtitle = r.winningTeam ? `${r.winningTeam} victory` : "Match completed";
+            outcomeText = r.mrWhiteGuessedTheme ? "Mr. White guessed the song" : `${hits} players scored`;
+          } else if (r.type === "audio_twist") {
+            title = r.trackB ? `${r.trackA?.title || r.title} + ${r.trackB.title}` : r.title || "Twisted track";
+            subtitle = r.twistType === "reverse" ? "Reverse Track" : r.twistType === "warp" ? "Speed Warp" : "Double Track";
+            outcomeText = eligible > 0 ? `${hits}/${eligible} guessed right` : `${hits} right`;
+          } else if (r.type === "hitster") {
+            subtitle = `${r.artist || ""}${r.releaseYear ? ` · ${r.releaseYear}` : ""}`;
+            outcomeText = eligible > 0 ? `${hits}/${eligible} guessed right` : `${hits} right`;
+          } else {
+            subtitle = `${r.artist || ""}${owner ? ` · Picked by ${owner.name}` : ""}`;
+            outcomeText = r.sneakyAwarded
+              ? `Sneaky pick! Nobody spotted ${owner?.name || "them"}`
+              : eligible > 0
+                ? `${hits}/${eligible} spotted ${owner?.name || "owner"}`
+                : `${hits} right`;
+          }
+
+          return `
+            <article class="recap-item">
+              <div class="recap-index">${roundNum}</div>
+              <div class="recap-body">
+                <div class="recap-title">${esc(title)}</div>
+                <div class="small-note">${esc(subtitle)}</div>
+                <div class="recap-meta-line">
+                  <span>${esc(outcomeText)}</span>
+                  ${
+                    topScorer
+                      ? `<span class="recap-top-scorer">Top: ${esc(topScorer.player.name)} (+${topScorer.delta})</span>`
+                      : ""
+                  }
+                </div>
+              </div>
+            </article>`;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
 function renderFinished() {
   stopPreviewAudio();
-  const board = getSortedLeaderboard(state);
+  const board = getDetailedLeaderboard(state);
   const winner = board[0];
   const awards = computeClubAwards(state);
+  const highlights = computeGameHighlights(state);
   const podiumSlots = [
-    board[1] ? { rank: "2nd place", player: board[1], first: false } : null,
-    board[0] ? { rank: "Club champion", player: board[0], first: true } : null,
-    board[2] ? { rank: "3rd place", player: board[2], first: false } : null,
+    board[1] ? { rank: "2nd place", player: board[1], placeClass: "is-second" } : null,
+    board[0] ? { rank: "Club champion", player: board[0], placeClass: "is-first" } : null,
+    board[2] ? { rank: "3rd place", player: board[2], placeClass: "is-third" } : null,
   ].filter(Boolean);
 
   const playedTracks =
@@ -6114,27 +6415,78 @@ function renderFinished() {
           ? state.roundHistory.flatMap((r) => [r.trackA, r.trackB].filter(Boolean))
           : state.roundHistory;
 
+  const activeTab =
+    runtime.finishedTab === "tracks" || state.roundHistory.length === 0 ? "tracks" : "recap";
+
+  const hasHighlights = Boolean(highlights.biggestRound || highlights.hardestRound || highlights.easiestRound);
+
   dom.main.innerHTML = `
-    <section>
-      <div style="text-align: center; max-width: 680px; margin: 0 auto 28px;">
-        <h1>${esc(winner ? `${winner.name} wins Guilty Tracker` : "Game complete!")}</h1>
-        <p style="margin: 0 auto;">Save tonight's tracks to Spotify or pick another game mode for Round 2.</p>
+    <section class="finished-screen">
+      <div class="finished-hero">
+        <h1>${esc(winner ? `${winner.name} wins ${getGameModeDisplayName()}` : "Game complete!")}</h1>
+        <p>${
+          winner
+            ? `${winner.score} ${winner.score === 1 ? "point" : "points"}${winner.voteAttempts > 0 ? ` with ${winner.accuracyPct}% guessing accuracy` : ""}. Review the full standings, round recap, and save tonight's tracks.`
+            : "Save tonight's tracks to Spotify or pick another game mode for Round 2."
+        }</p>
+      </div>
+
+      <div class="summary-stats-strip">
+        <div class="summary-stat">
+          <div class="summary-stat-value">${highlights.totalRounds}</div>
+          <div class="summary-stat-label">${highlights.totalRounds === 1 ? "Round played" : "Rounds played"}</div>
+        </div>
+        <div class="summary-stat">
+          <div class="summary-stat-value">${highlights.totalPlayers}</div>
+          <div class="summary-stat-label">${highlights.totalPlayers === 1 ? "Player" : "Players"}</div>
+        </div>
+        <div class="summary-stat">
+          <div class="summary-stat-value">${highlights.totalAttempts > 0 ? `${highlights.roomAccuracyPct}%` : highlights.totalTracks}</div>
+          <div class="summary-stat-label">${highlights.totalAttempts > 0 ? "Room accuracy" : "Tracks played"}</div>
+        </div>
+        <div class="summary-stat">
+          <div class="summary-stat-value">${highlights.biggestRound ? `+${highlights.biggestRound.delta}` : highlights.totalTracks}</div>
+          <div class="summary-stat-label">${highlights.biggestRound?.player ? `Best round (${esc(highlights.biggestRound.player.name)})` : "Tracks played"}</div>
+        </div>
       </div>
 
       <div class="podium-grid">
         ${podiumSlots
           .map(
             (slot) => `
-          <div class="podium-place ${slot.first ? "is-first" : ""}">
+          <div class="podium-place ${slot.placeClass}">
             <div class="podium-place-num">${esc(slot.rank)}</div>
-            <div class="handoff-avatar" style="background-color: ${esc(slot.player.color)}; width: 56px; height: 56px; margin-bottom: 12px;">
+            <div class="handoff-avatar" style="background-color: ${esc(slot.player.color)}; width: 60px; height: 60px; margin: 0 auto 12px;">
               ${esc(getInitials(slot.player.name))}
             </div>
             <h2>${esc(slot.player.name)}</h2>
-            <p class="small-note" style="margin: 4px auto 0;">${slot.player.score} ${slot.player.score === 1 ? "point" : "points"}${state.gameVariant === "hitster" && state.hitsterStyle === "timeline" ? ` · ${slot.player.timelineCount} timeline cards` : ""}</p>
+            <div class="podium-score">${slot.player.score} <span class="small-note">${slot.player.score === 1 ? "pt" : "pts"}</span></div>
+            <p class="small-note" style="margin: 6px auto 0;">
+              ${
+                state.gameVariant === "hitster" && state.hitsterStyle === "timeline"
+                  ? `${slot.player.timelineCount} timeline cards`
+                  : slot.player.voteAttempts > 0
+                    ? `${slot.player.accuracyPct}% accurate`
+                    : `${slot.player.correctCount} right`
+              }${slot.player.bestStreak >= 2 ? ` · ${slot.player.bestStreak}× streak` : ""}
+            </p>
           </div>`
           )
           .join("")}
+      </div>
+
+      <div class="surface-panel finished-leaderboard-panel">
+        <div class="host-lb-head">
+          <div>
+            <h2>Full final leaderboard</h2>
+            <p class="small-note" style="margin: 2px 0 0;">Every player ranked with score trend, accuracy, and streak</p>
+          </div>
+          <button type="button" class="text-btn" id="btn-copy-standings">Copy standings</button>
+        </div>
+        ${renderFullLeaderboardHtml(board, {
+          showSparkline: state.roundHistory.length >= 2,
+          showLastDelta: false,
+        })}
       </div>
 
       ${
@@ -6145,7 +6497,7 @@ function renderFinished() {
                   (a) => `
                 <div class="award-item">
                   <h3>${esc(a.title)}</h3>
-                  <div class="player-identity" style="margin-top: 8px;">
+                  <div class="player-identity" style="margin-top: 10px;">
                     <span class="player-avatar" style="background-color: ${esc(a.player.color)}">${esc(getInitials(a.player.name))}</span>
                     <div>
                       <div class="player-name">${esc(a.player.name)}</div>
@@ -6155,6 +6507,40 @@ function renderFinished() {
                 </div>`
                 )
                 .join("")}
+            </div>`
+          : ""
+      }
+
+      ${
+        hasHighlights
+          ? `<div class="highlights-strip">
+              ${
+                highlights.hardestRound
+                  ? `<div class="highlight-item">
+                      <h3>Toughest track</h3>
+                      <div class="highlight-main">${esc(highlights.hardestRound.title)}</div>
+                      <div class="small-note">Round ${highlights.hardestRound.roundNumber} · ${highlights.hardestRound.hits}/${highlights.hardestRound.eligible} guessed right</div>
+                    </div>`
+                  : ""
+              }
+              ${
+                highlights.easiestRound && (!highlights.hardestRound || highlights.easiestRound.roundNumber !== highlights.hardestRound.roundNumber)
+                  ? `<div class="highlight-item">
+                      <h3>Crowd gimme</h3>
+                      <div class="highlight-main">${esc(highlights.easiestRound.title)}</div>
+                      <div class="small-note">Round ${highlights.easiestRound.roundNumber} · ${highlights.easiestRound.hits}/${highlights.easiestRound.eligible} guessed right</div>
+                    </div>`
+                  : ""
+              }
+              ${
+                highlights.biggestRound?.player
+                  ? `<div class="highlight-item">
+                      <h3>Biggest single round</h3>
+                      <div class="highlight-main">${esc(highlights.biggestRound.player.name)} (+${highlights.biggestRound.delta} pts)</div>
+                      <div class="small-note">Round ${highlights.biggestRound.roundNumber} · ${esc(highlights.biggestRound.title)}</div>
+                    </div>`
+                  : ""
+              }
             </div>`
           : ""
       }
@@ -6180,33 +6566,45 @@ function renderFinished() {
           : ""
       }
 
-      <div class="workspace-grid" style="margin-top: 28px;">
+      <div class="workspace-grid" style="margin-top: 24px;">
         <div class="surface-panel">
-          <h2>Tonight's tracks</h2>
-          <table class="tracklist-table">
-            <thead>
-              <tr>
-                <th>Song</th>
-                <th>Details</th>
-                <th>Spotify</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${playedTracks
-                .map((r) => {
-                  const owner = r.ownerId || r.playerId ? getPlayerById(state, r.ownerId || r.playerId) : null;
-                  const url = r.youtubeId ? buildYouTubeWatchUrl(r.youtubeId) : buildSpotifyOpenUrl(r);
-                  const linkLabel = r.youtubeId ? "YouTube" : "Spotify";
-                  return `
-                  <tr>
-                    <td><strong>${esc(r.title)}</strong><br /><span class="small-note">${esc(r.artist)}</span></td>
-                    <td>${esc(owner ? owner.name : r.releaseYear ? String(r.releaseYear) : "Club track")}</td>
-                    <td><a href="${esc(url)}" target="_blank" rel="noopener">${linkLabel}</a></td>
-                  </tr>`;
-                })
-                .join("")}
-            </tbody>
-          </table>
+          <div class="finished-tabs-head">
+            <div class="segmented-control" role="tablist" aria-label="End of game details">
+              <button type="button" role="tab" class="seg-tab ${activeTab === "recap" ? "is-active" : ""}" aria-selected="${activeTab === "recap" ? "true" : "false"}" data-finished-tab="recap">Round recap (${state.roundHistory.length})</button>
+              <button type="button" role="tab" class="seg-tab ${activeTab === "tracks" ? "is-active" : ""}" aria-selected="${activeTab === "tracks" ? "true" : "false"}" data-finished-tab="tracks">Tonight's tracks (${playedTracks.length})</button>
+            </div>
+          </div>
+
+          ${
+            activeTab === "recap"
+              ? renderRoundRecapListHtml()
+              : `<div class="leaderboard-table-wrap">
+                  <table class="tracklist-table">
+                    <thead>
+                      <tr>
+                        <th>Song</th>
+                        <th>Details</th>
+                        <th>Listen</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${playedTracks
+                        .map((r) => {
+                          const owner = r.ownerId || r.playerId ? getPlayerById(state, r.ownerId || r.playerId) : null;
+                          const url = r.youtubeId ? buildYouTubeWatchUrl(r.youtubeId) : buildSpotifyOpenUrl(r);
+                          const linkLabel = r.youtubeId ? "YouTube" : "Spotify";
+                          return `
+                          <tr>
+                            <td><strong>${esc(r.title)}</strong><br /><span class="small-note">${esc(r.artist)}</span></td>
+                            <td>${esc(owner ? owner.name : r.releaseYear ? String(r.releaseYear) : "Club track")}</td>
+                            <td><a href="${esc(url)}" target="_blank" rel="noopener">${linkLabel}</a></td>
+                          </tr>`;
+                        })
+                        .join("")}
+                    </tbody>
+                  </table>
+                </div>`
+          }
         </div>
 
         <aside class="surface-panel" style="display: flex; flex-direction: column; gap: 14px;">
@@ -6227,9 +6625,29 @@ function renderFinished() {
     </section>
   `;
 
+  dom.main.querySelectorAll("[data-finished-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      runtime.finishedTab = btn.dataset.finishedTab;
+      renderFinished();
+    });
+  });
+
   if (runtime.spotifyConnected) wirePlaylistSelector(dom.main, "final-playlist-select");
   document.getElementById("btn-final-export-playlist")?.addEventListener("click", handleCreatePlaylist);
   document.getElementById("btn-final-connect-spotify")?.addEventListener("click", openSpotifyModal);
+  document.getElementById("btn-copy-standings")?.addEventListener("click", async () => {
+    const lines = [
+      `Guilty Tracker — ${getGameModeDisplayName()} Final Standings`,
+      ...board.map(
+        (p) =>
+          `${p.rank}. ${p.name} — ${p.score} pts${p.voteAttempts > 0 ? ` (${p.correctCount}/${p.voteAttempts}, ${p.accuracyPct}%)` : ""}${p.bestStreak >= 2 ? ` | Best streak: ${p.bestStreak}` : ""}`
+      ),
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      showToast("Final standings copied.", "success");
+    } catch {}
+  });
   document.getElementById("btn-copy-tracklist")?.addEventListener("click", async () => {
     const lines = playedTracks.map((r, i) => `${i + 1}. ${r.title} - ${r.artist} ${buildSpotifyOpenUrl(r)}`);
     try {
