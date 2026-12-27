@@ -3758,3 +3758,101 @@ p:last-child {
     transition: none;
   }
 }
+
+/* ==========================================================================
+   Compact Playlist Destination Controls & Song Card Action
+   ========================================================================== */
+
+.playlist-summary-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+
+.playlist-summary-text {
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.playlist-summary-text strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.playlist-change-btn {
+  padding: 2px 6px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.playlist-picker-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.playlist-create-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.playlist-create-inline .text-input {
+  flex: 1;
+  min-width: 160px;
+  min-height: 38px;
+}
+
+#round-slip-playlist-slot {
+  margin-left: auto;
+  align-self: flex-start;
+  flex-shrink: 0;
+}
+
+.slip-playlist-status {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--paper-muted);
+  white-space: nowrap;
+}
+
+.slip-playlist-btn {
+  background-color: rgba(19, 24, 21, 0.08);
+  border: 1px solid rgba(19, 24, 21, 0.18);
+  color: var(--paper-ink);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.slip-playlist-btn:hover:not(:disabled) {
+  background-color: rgba(19, 24, 21, 0.15);
+}
+
+.slip-playlist-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.reveal-playlist-line {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}

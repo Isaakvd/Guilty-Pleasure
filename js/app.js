@@ -266,6 +266,9 @@ const runtime = {
   // Host leaderboard & end-of-game view state
   hostShowLeaderboard: true,
   finishedTab: "recap",
+  // Compact playlist picker state
+  playlistPickerOpen: {},
+  playlistCreatingFor: "",
   // Phone / PIN player mode
   isPhoneClient: false,
   phoneRoomPin: "",
@@ -1262,7 +1265,29 @@ function closeSpotifyModal() {
   dom.spotifyModal.classList.add("hidden");
 }
 
+function getUnaddedSlipsCount() {
+  const added = new Set(state.addedToPlaylistSlipIds || []);
+  return (state.slips || []).filter((s) => !added.has(s.id)).length;
+}
+
 function renderPlaylistSelectorHtml(selectId = "target-playlist-select") {
+  const isOpen = Boolean(runtime.playlistPickerOpen[selectId]);
+  const isCreating = runtime.playlistCreatingFor === selectId;
+  const activeLabel = state.activePlaylistId
+    ? state.activePlaylistName || "Selected Spotify playlist"
+    : "New playlist (created automatically)";
+  const defaultNewName = `Guilty Tracker (${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })})`;
+
+  if (!isOpen && !isCreating) {
+    return `
+      <div class="playlist-summary-line">
+        <span class="playlist-summary-text">Saving to: <strong>${esc(activeLabel)}</strong></span>
+        <button type="button" class="text-btn playlist-change-btn" data-toggle-playlist-picker="${esc(selectId)}">Change</button>
+      </div>
+      ${runtime.spotifyPlaylistsError ? `<p class="small-note" style="margin-top: 6px; color: var(--coral);">${esc(runtime.spotifyPlaylistsError)}</p>` : ""}
+    `;
+  }
+
   const options = runtime.spotifyPlaylists
     .map(
       (pl) =>
@@ -1271,36 +1296,84 @@ function renderPlaylistSelectorHtml(selectId = "target-playlist-select") {
     .join("");
 
   return `
-    <div class="playlist-inline-bar">
-      <select class="select-input" id="${esc(selectId)}" aria-label="Target Spotify playlist">
-        <option value="">Create new playlist automatically</option>
-        ${options}
-      </select>
-      <button type="button" class="btn-secondary" data-create-new-playlist style="min-height: 38px; padding: 0 14px;">+ New playlist</button>
+    <div class="playlist-picker-expanded">
+      <div class="playlist-inline-bar">
+        <select class="select-input" id="${esc(selectId)}" aria-label="Target Spotify playlist">
+          <option value="" ${!state.activePlaylistId && !isCreating ? "selected" : ""}>Create new playlist automatically</option>
+          <option value="__create_new__" ${isCreating ? "selected" : ""}>+ Create new playlist...</option>
+          ${options}
+        </select>
+        <button type="button" class="text-btn playlist-change-btn" data-close-playlist-picker="${esc(selectId)}">Done</button>
+      </div>
+      ${
+        isCreating
+          ? `<form class="playlist-create-inline" data-create-playlist-form="${esc(selectId)}">
+              <input type="text" class="text-input" data-new-playlist-name placeholder="Playlist name" value="${esc(defaultNewName)}" maxlength="100" required />
+              <button type="submit" class="btn-primary" style="min-height: 38px; padding: 0 14px;">Create</button>
+              <button type="button" class="text-btn" data-cancel-create-playlist="${esc(selectId)}">Cancel</button>
+            </form>`
+          : ""
+      }
+      ${runtime.spotifyPlaylistsError ? `<p class="small-note" style="margin-top: 6px; color: var(--coral);">${esc(runtime.spotifyPlaylistsError)}</p>` : ""}
     </div>
-    ${runtime.spotifyPlaylistsError ? `<p class="small-note" style="margin-top: 6px; color: var(--coral);">${esc(runtime.spotifyPlaylistsError)}</p>` : ""}
   `;
 }
 
 function wirePlaylistSelector(root, selectId = "target-playlist-select") {
+  const rerenderView = () => {
+    render();
+    if (!dom.spotifyModal.classList.contains("hidden")) renderSpotifyModalBody();
+  };
+
+  root.querySelector(`[data-toggle-playlist-picker="${selectId}"]`)?.addEventListener("click", () => {
+    runtime.playlistPickerOpen[selectId] = true;
+    rerenderView();
+  });
+
+  root.querySelector(`[data-close-playlist-picker="${selectId}"]`)?.addEventListener("click", () => {
+    runtime.playlistPickerOpen[selectId] = false;
+    runtime.playlistCreatingFor = "";
+    rerenderView();
+  });
+
   root.querySelector(`#${selectId}`)?.addEventListener("change", (e) => {
     const id = e.target.value;
+    if (id === "__create_new__") {
+      runtime.playlistCreatingFor = selectId;
+      rerenderView();
+      const input = document.querySelector(`[data-create-playlist-form="${selectId}"] [data-new-playlist-name]`);
+      input?.focus();
+      input?.select();
+      return;
+    }
+    runtime.playlistCreatingFor = "";
     const found = runtime.spotifyPlaylists.find((p) => p.id === id);
     state.activePlaylistId = found ? found.id : "";
     state.activePlaylistName = found ? found.name : "";
     state.activePlaylistUrl = found ? found.url : "";
+    runtime.playlistPickerOpen[selectId] = false;
     saveGameState(state);
-    render();
-    if (!dom.spotifyModal.classList.contains("hidden")) renderSpotifyModalBody();
+    rerenderView();
   });
 
-  root.querySelector("[data-create-new-playlist]")?.addEventListener("click", async () => {
-    const defaultName = `Guilty Tracker (${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })})`;
-    const customName = window.prompt("New Spotify playlist name:", defaultName);
-    if (!customName || !customName.trim()) return;
+  root.querySelector(`[data-cancel-create-playlist="${selectId}"]`)?.addEventListener("click", () => {
+    runtime.playlistCreatingFor = "";
+    rerenderView();
+  });
+
+  root.querySelector(`[data-create-playlist-form="${selectId}"]`)?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = e.currentTarget.querySelector("[data-new-playlist-name]");
+    const customName = input?.value?.trim() || "";
+    if (!customName) return;
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Creating...";
+    }
     try {
       const created = await createEmptySpotifyPlaylist({
-        name: customName.trim(),
+        name: customName,
         description: "Songs played during Guilty Tracker.",
         isPublic: false,
       });
@@ -1309,12 +1382,17 @@ function wirePlaylistSelector(root, selectId = "target-playlist-select") {
       state.activePlaylistName = created.name;
       state.activePlaylistUrl = created.url;
       state.lastPlaylistUrl = created.url;
+      runtime.playlistCreatingFor = "";
+      runtime.playlistPickerOpen[selectId] = false;
       saveGameState(state);
       showToast(`Playlist "${created.name}" created and selected!`, "success");
-      render();
-      if (!dom.spotifyModal.classList.contains("hidden")) renderSpotifyModalBody();
+      rerenderView();
     } catch (err) {
       showToast(err.message || "Could not create Spotify playlist.", "error");
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Create";
+      }
     }
   });
 }
@@ -1353,8 +1431,7 @@ function renderSpotifyModalBody() {
         </div>
       </div>
       <div class="section-block">
-        <h3>Live Spotify playlist</h3>
-        <p class="small-note" style="margin-bottom: 10px;">Pick an existing playlist or create a new one so songs can be added immediately.</p>
+        <h3>Playlist destination</h3>
         ${renderPlaylistSelectorHtml("modal-playlist-select")}
         <label class="switch-row" style="margin-top: 12px;">
           <span class="switch-copy">
@@ -1363,21 +1440,21 @@ function renderSpotifyModalBody() {
           </span>
           <input type="checkbox" class="switch-input" id="modal-toggle-autoadd" ${state.autoAddToPlaylist ? "checked" : ""} />
         </label>
-        ${
-          state.slips.length > 0
-            ? `<div style="margin-top: 14px;">
-                <button type="button" class="btn-primary btn-block" id="btn-modal-export-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
-                  ${
-                    runtime.playlistBusy
-                      ? "Adding songs to Spotify..."
-                      : state.activePlaylistId
-                        ? `Add all ${state.slips.length} songs to "${esc(state.activePlaylistName)}"`
-                        : `Create playlist with all ${state.slips.length} songs`
-                  }
-                </button>
-              </div>`
-            : ""
-        }
+        ${(() => {
+          const unaddedCount = getUnaddedSlipsCount();
+          if (state.slips.length === 0 || unaddedCount === 0) return "";
+          return `<div style="margin-top: 14px;">
+            <button type="button" class="btn-primary btn-block" id="btn-modal-export-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
+              ${
+                runtime.playlistBusy
+                  ? "Adding songs to Spotify..."
+                  : state.activePlaylistId
+                    ? `Add ${unaddedCount} remaining ${unaddedCount === 1 ? "song" : "songs"} to "${esc(state.activePlaylistName)}"`
+                    : `Create playlist with ${unaddedCount} ${unaddedCount === 1 ? "song" : "songs"}`
+              }
+            </button>
+          </div>`;
+        })()}
       </div>
     `;
 
@@ -4429,9 +4506,8 @@ function renderPotReady() {
       ${
         runtime.spotifyConnected
           ? `<div style="text-align: left; margin: 0 auto 22px; max-width: 480px;">
-              <h3 style="margin-bottom: 8px;">Add immediately to Spotify playlist</h3>
               ${renderPlaylistSelectorHtml("pot-ready-playlist-select")}
-              <label class="switch-row" style="margin-top: 8px;">
+              <label class="switch-row" style="margin-top: 10px;">
                 <span class="switch-copy">
                   <span class="switch-title">Auto-add each song as it plays</span>
                   <span class="switch-desc">Tracks are added one by one so nobody can peek ahead.</span>
@@ -4448,11 +4524,13 @@ function renderPotReady() {
         </button>
 
         ${
-          runtime.spotifyConnected
+          runtime.spotifyConnected && getUnaddedSlipsCount() > 0 && !state.autoAddToPlaylist
             ? `<button type="button" class="btn-secondary btn-block" id="btn-pre-playlist" ${runtime.playlistBusy ? "disabled" : ""}>
-                ${runtime.playlistBusy ? "Adding songs to Spotify..." : "Add all songs to Spotify playlist"}
+                ${runtime.playlistBusy ? "Adding songs to Spotify..." : `Add ${getUnaddedSlipsCount()} songs to Spotify playlist`}
               </button>`
-            : `<button type="button" class="text-btn" id="btn-connect-for-playlist">Connect Spotify for full speaker autoplay &amp; playlists</button>`
+            : !runtime.spotifyConnected
+              ? `<button type="button" class="text-btn" id="btn-connect-for-playlist">Connect Spotify for full speaker autoplay &amp; playlists</button>`
+              : ""
         }
       </div>
     </section>
@@ -5438,9 +5516,6 @@ function renderRoundSpotifyToolbarHtml(slip, isInPlaylist) {
     <div class="playback-toolbar">
       <button type="button" class="btn-primary" id="btn-spotify-play">${runtime.spotifyPlaying ? "Restart on Spotify" : "Play on Spotify"}</button>
       <button type="button" class="btn-secondary" id="btn-spotify-pause">Pause</button>
-      <button type="button" class="btn-secondary" id="btn-instant-add-playlist" ${runtime.addingSlipToPlaylist ? "disabled" : ""}>
-        ${runtime.addingSlipToPlaylist ? "Adding..." : isInPlaylist ? "In playlist" : "+ Add to playlist"}
-      </button>
       ${
         runtime.spotifyDevices.length > 0
           ? `<select class="select-input" id="stage-device-select" style="width: auto; flex: 1; min-width: 170px;">
@@ -5690,6 +5765,16 @@ function renderRoundPlaying(slip, pinBadgeText) {
       wireRoundSpotifyToolbar(slip);
     }
 
+    const slipPlaylistSlot = document.getElementById("round-slip-playlist-slot");
+    if (slipPlaylistSlot) {
+      slipPlaylistSlot.innerHTML = runtime.spotifyConnected
+        ? state.autoAddToPlaylist || isInPlaylist
+          ? `<span class="slip-playlist-status">${runtime.addingSlipToPlaylist ? "Saving..." : isInPlaylist ? "Saved ✓" : "Auto-add"}</span>`
+          : `<button type="button" class="slip-playlist-btn" id="btn-instant-add-playlist" ${runtime.addingSlipToPlaylist ? "disabled" : ""}>${runtime.addingSlipToPlaylist ? "Adding..." : "+ Playlist"}</button>`
+        : "";
+      document.getElementById("btn-instant-add-playlist")?.addEventListener("click", () => addSlipImmediatelyToPlaylist(slip));
+    }
+
     const mediaWrap = document.getElementById("round-media-container");
     if (mediaWrap && mediaWrap.dataset.mediaSig !== mediaState.sig) {
       mediaWrap.dataset.mediaSig = mediaState.sig;
@@ -5728,6 +5813,13 @@ function renderRoundPlaying(slip, pinBadgeText) {
                 <h1 class="slip-title" style="font-size: var(--text-heading);">${esc(blind ? "Mystery track" : slip.title)}</h1>
                 <div class="slip-artist">${esc(blind ? "Listen closely — title & year reveal after votes" : slip.artist)}</div>
               </div>
+              <span id="round-slip-playlist-slot">${
+                runtime.spotifyConnected
+                  ? state.autoAddToPlaylist || isInPlaylist
+                    ? `<span class="slip-playlist-status">${runtime.addingSlipToPlaylist ? "Saving..." : isInPlaylist ? "Saved ✓" : "Auto-add"}</span>`
+                    : `<button type="button" class="slip-playlist-btn" id="btn-instant-add-playlist" ${runtime.addingSlipToPlaylist ? "disabled" : ""}>${runtime.addingSlipToPlaylist ? "Adding..." : "+ Playlist"}</button>`
+                  : ""
+              }</span>
             </div>
           </article>
 
@@ -6159,12 +6251,16 @@ function renderRoundReveal(slip) {
 
         ${
           runtime.spotifyConnected
-            ? `<div style="margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
-                <span class="small-note">${isInPlaylist ? `Saved in ${esc(state.activePlaylistName || "Spotify playlist")}` : "Keep this track in your playlist?"}</span>
-                <button type="button" class="btn-secondary" id="btn-reveal-add-playlist" style="min-height: 36px; padding: 0 14px;" ${runtime.addingSlipToPlaylist || isInPlaylist ? "disabled" : ""}>
-                  ${isInPlaylist ? "In playlist" : "+ Add to playlist"}
-                </button>
-              </div>`
+            ? isInPlaylist || state.autoAddToPlaylist
+              ? `<div class="reveal-playlist-line">
+                  <span class="small-note">${isInPlaylist ? `Saved to <strong>${esc(state.activePlaylistName || "Spotify playlist")}</strong> ✓` : "Auto-adding to Spotify playlist"}</span>
+                </div>`
+              : `<div class="reveal-playlist-line">
+                  <span class="small-note">Save to ${esc(state.activePlaylistName || "Spotify playlist")}?</span>
+                  <button type="button" class="btn-secondary" id="btn-reveal-add-playlist" style="min-height: 34px; padding: 0 12px;" ${runtime.addingSlipToPlaylist ? "disabled" : ""}>
+                    ${runtime.addingSlipToPlaylist ? "Adding..." : "+ Playlist"}
+                  </button>
+                </div>`
             : ""
         }
 
